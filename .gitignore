@@ -1,0 +1,29 @@
+# Secrets & Environment
+.env
+.env.local
+.env.*.local
+
+# Python Virtual Environments & Cache
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Runtime Document, Database & Vector Storage
+uploads/
+faiss_store/
+data/
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log

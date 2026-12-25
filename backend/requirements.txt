@@ -1,0 +1,24 @@
+# DocFlow AI — Backend Dependencies
+# Python 3.10+ recommended
+
+# Web Framework & Validation
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+python-multipart>=0.0.9
+python-dotenv>=1.0.1
+
+# PDF Parsing & Vector RAG Engine
+pypdf>=4.2.0
+sentence-transformers>=3.0.0
+faiss-cpu>=1.8.0
+numpy>=1.26.0
+
+# Google Gemini Official SDK (gemini-2.5-flash)
+google-genai>=1.0.0
+
+# MySQL Database & Pooling (cryptography required for MySQL 8 caching_sha2_password)
+PyMySQL>=1.1.0
+SQLAlchemy>=2.0.30
+cryptography>=42.0.0
