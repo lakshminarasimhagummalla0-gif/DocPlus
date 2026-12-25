@@ -1,24 +1,56 @@
 """
-Configuration module for DocFlow AI.
+Configuration module for DocPlus.
 
-Loads runtime settings from environment variables and a root-level `.env` file
-using Pydantic v2 Settings. Never hardcode API keys or database passwords here.
+Loads `.env` from the absolute project root (`Path(__file__).resolve().parent.parent / ".env"`)
+with `override=False` so OS environment variables injected by Railway / Render / Docker
+always take priority over local `.env` values.
+
+Strips surrounding whitespace and quotes from secrets (`GEMINI_API_KEY`, `JWT_SECRET`)
+and supports live runtime updates without restarting the server.
 """
 
+import logging
+import os
 import re
+import secrets
 from pathlib import Path
 from typing import List
-from pydantic import Field
+
+from dotenv import load_dotenv
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+logger = logging.getLogger("docplus.config")
 
-# Project root resolves to the parent directory of `backend/`.
+# Absolute path to project root and root-level `.env`
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = BASE_DIR / ".env"
 
+# Load `.env` into os.environ WITHOUT overriding already-set OS environment variables.
+if ENV_PATH.exists():
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+_PLACEHOLDER_KEYS = {
+    "",
+    "your_gemini_api_key_here",
+    "YOUR_GEMINI_API_KEY",
+    "replace-with-your-key",
+    "changeme",
+}
+
+_PROCESS_FALLBACK_JWT_SECRET = secrets.token_urlsafe(48)
+
+
+def _clean_secret(raw: str) -> str:
+    """Trim whitespace and matching single/double wrapping quotes from secrets."""
+    val = (raw or "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+        val = val[1:-1].strip()
+    return val
+
 
 class Settings(BaseSettings):
-    """Strongly typed application settings loaded from environment / .env."""
+    """Strongly typed application settings loaded from OS env and root `.env`."""
 
     model_config = SettingsConfigDict(
         env_file=str(ENV_PATH),
@@ -29,9 +61,14 @@ class Settings(BaseSettings):
 
     # --- App Metadata ---
     app_name: str = "DocPlus — Enterprise Document & Data Intelligence Platform"
-    app_version: str = "2.0.0"
+    app_version: str = "2.1.0"
     debug: bool = False
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
+
+    # --- Authentication (JWT + bcrypt) ---
+    jwt_secret: str = Field(default="", alias="JWT_SECRET")
+    jwt_expire_hours: int = Field(default=168, alias="JWT_EXPIRE_HOURS", ge=1, le=720)
+    cookie_secure: bool = Field(default=False, alias="COOKIE_SECURE")
 
     # --- Gemini API ---
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
@@ -42,11 +79,11 @@ class Settings(BaseSettings):
     mysql_port: int = Field(default=3306, alias="MYSQL_PORT")
     mysql_user: str = Field(default="root", alias="MYSQL_USER")
     mysql_password: str = Field(default="", alias="MYSQL_PASSWORD")
-    mysql_db: str = Field(default="docflow_ai", alias="MYSQL_DB")
+    mysql_db: str = Field(default="docplus", alias="MYSQL_DB")
     mysql_pool_size: int = Field(default=5, alias="MYSQL_POOL_SIZE")
     mysql_max_overflow: int = Field(default=10, alias="MYSQL_MAX_OVERFLOW")
 
-    # --- Local SQLite Fallback (used automatically when MySQL is offline) ---
+    # --- Local SQLite Fallback (active automatically if MySQL is offline) ---
     enable_sqlite_fallback: bool = Field(default=True, alias="ENABLE_SQLITE_FALLBACK")
 
     # --- Ingestion & RAG Tuning ---
@@ -63,42 +100,64 @@ class Settings(BaseSettings):
     data_dir: Path = BASE_DIR / "data"
     frontend_dir: Path = BASE_DIR / "frontend"
 
+    @field_validator("gemini_api_key", "jwt_secret", mode="before")
+    @classmethod
+    def _strip_quotes(cls, value):
+        return _clean_secret(str(value or ""))
+
     @property
     def sqlite_path(self) -> Path:
-        return self.data_dir / "docflow_local.db"
+        return self.data_dir / "docplus_local.db"
 
     @property
     def cors_origin_list(self) -> List[str]:
-        """Parse comma-separated CORS origins into a clean list."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     @property
     def max_file_size_bytes(self) -> int:
-        """Convert max upload size in MB to bytes."""
         return self.max_file_size_mb * 1024 * 1024
+
+    def get_gemini_api_key(self) -> str:
+        """
+        Return the active Gemini API key, prioritizing live OS environment
+        variables so runtime changes are always picked up cleanly.
+        """
+        env_key = _clean_secret(os.environ.get("GEMINI_API_KEY", ""))
+        if env_key and env_key not in _PLACEHOLDER_KEYS:
+            if self.gemini_api_key != env_key:
+                self.gemini_api_key = env_key
+            return env_key
+        cleaned = _clean_secret(self.gemini_api_key)
+        return "" if cleaned in _PLACEHOLDER_KEYS else cleaned
 
     @property
     def is_gemini_configured(self) -> bool:
-        """Return True when a non-placeholder Gemini API key is configured."""
-        key = (self.gemini_api_key or "").strip()
-        placeholders = {
-            "",
-            "your_gemini_api_key_here",
-            "YOUR_GEMINI_API_KEY",
-            "replace-with-your-key",
-        }
-        return key not in placeholders and len(key) >= 12
+        key = self.get_gemini_api_key()
+        return bool(key) and key not in _PLACEHOLDER_KEYS and len(key) >= 12
+
+    def get_jwt_secret(self) -> str:
+        """
+        Return the JWT signing secret from env / `.env`.
+        Falls back to a process-local CSPRNG secret in dev if unset (with warning).
+        """
+        env_secret = _clean_secret(os.environ.get("JWT_SECRET", ""))
+        if env_secret and env_secret not in _PLACEHOLDER_KEYS and len(env_secret) >= 16:
+            return env_secret
+        cleaned = _clean_secret(self.jwt_secret)
+        if cleaned and cleaned not in _PLACEHOLDER_KEYS and len(cleaned) >= 16:
+            return cleaned
+        return _PROCESS_FALLBACK_JWT_SECRET
 
 
 def update_env_gemini_key(new_key: str) -> None:
     """
-    Safely persist a Gemini API key to `.env` and update runtime `settings`
-    in memory so users can enable Gemini 2.5 Flash directly from the UI.
+    Safely persist a Gemini API key into `.env` and update runtime env/settings
+    in memory so Gemini 2.5 Flash activates immediately without restarting.
     """
-    cleaned = new_key.strip()
+    cleaned = _clean_secret(new_key)
     if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
         raise ValueError("API key contains invalid control characters.")
-    if len(cleaned) < 12 or len(cleaned) > 256:
+    if len(cleaned) < 12 or len(cleaned) > 256 or cleaned in _PLACEHOLDER_KEYS:
         raise ValueError("Please enter a valid Gemini API key.")
 
     lines: List[str] = []
@@ -121,12 +180,18 @@ def update_env_gemini_key(new_key: str) -> None:
         out_lines.append(f"GEMINI_API_KEY={cleaned}")
 
     ENV_PATH.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    os.environ["GEMINI_API_KEY"] = cleaned
     settings.gemini_api_key = cleaned
 
 
 settings = Settings()
 
-# Ensure runtime directories exist so file saves, SQLite fallback, and FAISS succeed.
+if not settings.jwt_secret or settings.jwt_secret in _PLACEHOLDER_KEYS:
+    logger.warning(
+        "JWT_SECRET is not set; using an ephemeral CSPRNG secret for this process. "
+        "Set JWT_SECRET in your environment/.env for persistent sessions across restarts."
+    )
+
 settings.upload_dir.mkdir(parents=True, exist_ok=True)
 settings.faiss_dir.mkdir(parents=True, exist_ok=True)
 settings.data_dir.mkdir(parents=True, exist_ok=True)

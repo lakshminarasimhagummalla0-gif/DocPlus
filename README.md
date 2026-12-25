@@ -1,45 +1,17 @@
 # DocPlus — Enterprise Document & Data Intelligence Platform
 
-A handcrafted, SaaS-style full-stack RAG platform inspired by **Linear**, **Perplexity**, and **Vercel**—built with **FastAPI**, **FAISS**, **Sentence Transformers**, **Gemini 2.5 Flash**, **MySQL** (with automatic local SQLite fallback), and **Vanilla JS**.
-
-Upload one or multiple PDFs, ask grounded questions with **clickable inline `[p. X]` citations**, jump a **split-screen PDF Preview iframe** straight to the cited page, extract **schema-validated business JSON** (exportable to CSV/JSON), and evaluate retrieval quality & faithfulness in a live **Analytics & Evaluation** view.
+A handcrafted, full-stack SaaS RAG platform inspired by **Linear**, **Perplexity**, and **Vercel**—built with **FastAPI**, **FAISS**, **Sentence Transformers**, **Gemini 2.5 Flash**, **bcrypt + PyJWT Auth**, **MySQL** (with automatic local SQLite fallback), and **Vanilla JS**.
 
 ---
 
 ## Key Features
 
-- **Linear × Perplexity × Vercel Design System**: Restrained Obsidian dark mode (`#09090B`, `#111113`, `#18181B`, hairline `rgba(255,255,255,0.08)` borders, single `#3B82F6` accent, `#FAFAFA` primary buttons) + persisted Light mode, `Inter` + `JetBrains Mono` typography, smooth transitions, and mobile slide-over drawer.
-- **Seamless Upload-to-Preview Flow**: Global drag-and-drop overlay, inline staged progress row (`Uploading…` → `Parsing pages…` → `Chunking & Embedding…` → `Ready`), auto-selects the new PDF, opens Chat + **right-side PDF Preview Panel** at Page 1, and shows 3 tailored starter prompts.
-- **Split-Screen Citation Verification**: Hovering any `[p. X]` chip displays a quick snippet tooltip; clicking simultaneously expands/highlights the matching source evidence card (with cosine similarity bar) AND jumps the `<iframe src="/api/documents/{doc_id}/file#page=X">` PDF viewer directly to that page (with a `Text` fallback toggle).
-- **One-Click Next Actions**: Under every completed answer, click `Extract Structured Data` (auto-triggers extraction if missing), `Ask Follow-up`, or `Run Self-Evaluation` (pre-fills document & question in Analytics).
-- **Dual-Database & Zero-Key Resilience**: Uses **MySQL 8+** as primary database (`SQLAlchemy QueuePool` + `PyMySQL`), seamlessly falling back to local SQLite (`data/docflow_local.db`) when MySQL is offline. Uses **Gemini 2.5 Flash** (`google-genai`) when `GEMINI_API_KEY` is configured, and falls back to real local FAISS extractive retrieval + heuristic extraction otherwise.
-- **RAG Evaluation & Analytics**: Minimal KPI cards (`Documents`, `Chunks Indexed`, `Queries`, `Avg Latency`), SVG latency chart, document chunk breakdown, and interactive **Run Self-Evaluation** table logging Retrieval Hit Rate, Keyword Match, and Faithfulness.
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    UI["DocPlus SPA\n(HTML5 / CSS3 / Vanilla JS\n+ Split PDF Preview)"] -->|"REST /api/*"| API["FastAPI Backend\n(Uvicorn + Pydantic v2)"]
-
-    subgraph Ingestion ["PDF Ingestion & Vector Engine"]
-        API -->|"POST /api/upload"| PDF["pypdf Parser\n(Exact Page Numbers)"]
-        PDF --> CHUNK["Overlapping Chunker\n(Boundary-Aware)"]
-        CHUNK --> EMB["SentenceTransformer\n(all-MiniLM-L6-v2)"]
-        EMB --> FAISS["FAISS IndexFlatIP\n(L2-Normalized Cosine)"]
-    end
-
-    subgraph RAG ["Grounded RAG & Intelligence"]
-        API -->|"POST /api/ask"| SEARCH["Vector Search\n(Single Doc or Global)"]
-        SEARCH --> FAISS
-        SEARCH --> GEM["Gemini 2.5 Flash\n(or Local Extractive Fallback)"]
-        API -->|"POST /api/extract/{id}"| GEM
-        API -->|"POST /api/evaluate/{id}"| GEM
-    end
-
-    API <-->|"SQLAlchemy Core\n(Parameterized SQL)"| DB[("MySQL 8+ Primary\nor Local SQLite Fallback")]
-```
+- **Secure Multi-User Authentication**: Email/password **Signup / Login / Logout** powered by `bcrypt` password hashing and `PyJWT` (`HS256`) supporting both `Authorization: Bearer` headers and `HttpOnly; SameSite=Lax` session cookies. Every user's documents, FAISS search scope, chat history, extractions, PDF previews, and evaluations are strictly isolated via `user_id` ownership checks.
+- **Restrained Obsidian / Light SaaS UI**: High-contrast dark default (`#09090B`, `#111113`, `#18181B`, hairline `rgba(255,255,255,0.08)` borders, `#3B82F6` accent, `#FAFAFA` primary buttons) + persisted Light mode, `Inter` + `JetBrains Mono` typography, and responsive mobile slide-over drawer.
+- **Upload-to-Preview Flow**: Global drag-and-drop overlay, inline staged progress states (`Uploading…` → `Parsing pages…` → `Chunking & Embedding…` → `Ready`), auto-select, right-side **Split PDF Preview Panel** (`<iframe src="/api/documents/{doc_id}/file#page=X">`), and 3 starter prompts.
+- **Grounded RAG & Inline Citations**: Hovering any `[p. X]` chip previews the matching excerpt tooltip; clicking simultaneously expands/highlights the evidence card (with cosine similarity bar) AND jumps the PDF preview iframe directly to `#page=X`.
+- **One-Click Next Actions**: Under every answer, click `Extract Structured Data` (auto-triggers extraction if missing), `Ask Follow-up`, or `Run Self-Evaluation` (pre-fills document & question in Analytics).
+- **Dual-Database & Resilient AI Engine**: Uses **MySQL 8+** as primary database (`SQLAlchemy QueuePool` + `PyMySQL`, safe idempotent `user_id` migrations) with automatic local SQLite fallback (`data/docplus_local.db`). Uses **Gemini 2.5 Flash** (`google-genai`) when `GEMINI_API_KEY` is configured, falling back to real local FAISS extractive retrieval + heuristic extraction when offline/unconfigured.
 
 ---
 
@@ -47,24 +19,28 @@ flowchart LR
 
 Swagger UI: **`/api/docs`**
 
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/api/health` | Live status for DB (`mysql`/`sqlite`), Gemini, and FAISS |
-| `POST` | `/api/upload` | Upload PDF, parse pages, chunk, embed, update FAISS & DB |
-| `POST` | `/api/sample-pdf` | Generate & index a 5-page enterprise sample PDF |
-| `GET` | `/api/documents` | List all uploaded documents and aggregate chunk counts |
-| `GET` | `/api/documents/{doc_id}/file` | Stream original PDF inline for split-screen preview iframe |
-| `GET` | `/api/documents/{doc_id}/pages/{page_number}` | Extracted text & chunk count for a specific page |
-| `DELETE` | `/api/documents/{doc_id}` | Delete document records and atomically rebuild FAISS |
-| `POST` | `/api/ask` | Grounded RAG Q&A with clickable citations & latency (`ms`) |
-| `GET` | `/api/history/{doc_id}` | Conversation history (`__all__` for cross-doc scope) |
-| `GET` | `/api/documents/{doc_id}/export-chat` | Export conversation history as Markdown (`.md`) |
-| `POST` | `/api/extract/{doc_id}` | Extract strict structured JSON & persist in DB |
-| `GET` | `/api/extract/{doc_id}` | Fetch saved structured JSON extraction |
-| `GET` | `/api/analytics` | Live KPIs, latency series, doc breakdown, and eval logs |
-| `POST` | `/api/evaluate/{doc_id}` | Run Retrieval Hit + Keyword + Faithfulness self-evaluation |
-| `POST` | `/api/settings/gemini-key` | Save & activate `GEMINI_API_KEY` in `.env` at runtime |
-| `POST` | `/api/settings/reconnect-db` | Retry connecting to MySQL |
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/health` | Public | Checks DB (`SELECT 1`), `GEMINI_API_KEY` validity, and FAISS index |
+| `POST` | `/api/auth/signup` | Public | Register a new account (`bcrypt` + JWT cookie & token) |
+| `POST` | `/api/auth/login` | Public | Sign in and issue signed JWT session |
+| `POST` | `/api/auth/logout` | Public | Clear session cookie |
+| `GET` | `/api/auth/me` | Required | Fetch current authenticated user |
+| `POST` | `/api/upload` | Required | Upload PDF, parse pages, chunk, embed, store in FAISS & DB |
+| `POST` | `/api/sample-pdf` | Required | Generate & index a 5-page enterprise sample PDF |
+| `GET` | `/api/documents` | Required | List current user's documents and chunk counts |
+| `GET` | `/api/documents/{doc_id}/file` | Required | Stream user's original PDF inline for preview iframe |
+| `GET` | `/api/documents/{doc_id}/pages/{page_number}` | Required | Extracted text & chunk count for a specific page |
+| `DELETE` | `/api/documents/{doc_id}` | Required | Delete user's document and atomically rebuild FAISS |
+| `POST` | `/api/ask` | Required | Grounded RAG Q&A (strictly scoped to user's chunks) |
+| `GET` | `/api/history/{doc_id}` | Required | Conversation history (`__all__` for cross-doc scope) |
+| `GET` | `/api/documents/{doc_id}/export-chat` | Required | Export chat history as Markdown (`.md`) |
+| `POST` | `/api/extract/{doc_id}` | Required | Extract structured JSON and save in DB |
+| `GET` | `/api/extract/{doc_id}` | Required | Fetch saved structured JSON extraction |
+| `GET` | `/api/analytics` | Required | User-scoped KPIs, latency series, and eval logs |
+| `POST` | `/api/evaluate/{doc_id}` | Required | Run Retrieval Hit + Keyword + Faithfulness check |
+| `POST` | `/api/settings/gemini-key` | Required | Save & verify `GEMINI_API_KEY` in `.env` at runtime |
+| `POST` | `/api/settings/reconnect-db` | Required | Retry connecting to MySQL |
 
 ---
 
@@ -77,21 +53,23 @@ python -m venv venv
 pip install -r backend/requirements.txt
 
 cp .env.example .env
-# Edit .env with GEMINI_API_KEY and MySQL credentials (optional — runs locally without them!)
+# Edit .env with GEMINI_API_KEY, JWT_SECRET, and MySQL credentials
 
 uvicorn backend.main:app --reload
 ```
 
-Open **`http://localhost:8000`**.
+Open **`http://localhost:8000`**, create an account, and upload a PDF (or load the 5-page sample report).
 
 ---
 
-## One-Click Cloud Deployment
+## Deployment (Railway / Render / Docker)
 
-DocPlus ships ready for Docker deployment across platforms supporting Python ML workloads (`faiss-cpu`, `torch`, `sentence-transformers`):
+Deployment configs included: [Dockerfile](./Dockerfile), [railway.json](./railway.json), [render.yaml](./render.yaml), and [Procfile](./Procfile) (`uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000}`).
 
-- **Railway** ([railway.json](./railway.json) + [Dockerfile](./Dockerfile)): Connect your GitHub repo → Railway auto-detects `Dockerfile`, sets `$PORT`, and monitors `/api/health`.
-- **Render** ([render.yaml](./render.yaml) + [Dockerfile](./Dockerfile)): Create a new Blueprint from your GitHub repo and supply `GEMINI_API_KEY` (plus optional MySQL env vars).
-- **Hugging Face Spaces (Docker, Free 16 GB RAM)**: Best zero-cost option for `sentence-transformers` + `faiss-cpu`. Set Space SDK to Docker and push this repo.
+Set these environment variables in your hosting dashboard:
+- `GEMINI_API_KEY` — Google AI Studio key for Gemini 2.5 Flash
+- `JWT_SECRET` — Long random string (`openssl rand -hex 32`)
+- `COOKIE_SECURE` — Set to `true` on HTTPS production domains
+- `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB` — Optional (falls back to SQLite if unset)
 
-> **Security:** `.env`, `data/`, `uploads/`, and `faiss_store/` are strictly excluded via `.gitignore` and `.dockerignore`. Never commit API keys or database passwords.
+> **Security:** `.env`, `data/`, `uploads/`, and `faiss_store/` are excluded via `.gitignore` and `.dockerignore`.

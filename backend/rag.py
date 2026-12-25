@@ -1,35 +1,35 @@
 """
-RAG Engine, Grounded Gemini Q&A, Structured JSON Extraction, and Self-Evaluation.
+RAG Engine, Grounded Gemini Q&A, Structured JSON Extraction, and Self-Evaluation for DocPlus.
 
-Primary AI Mode: Official `google-genai` SDK (`gemini-2.5-flash`).
-Zero-Config Local Fallback Mode (when `GEMINI_API_KEY` is not yet configured):
-  - Grounded Q&A runs REAL FAISS retrieval and extracts the highest-scoring sentences
-    with exact clickable `(Page X)` citations (no hallucination, zero dead 503s).
-  - Structured Extraction runs real regex/entity/date/financial/action parsing across
-    exact page markers so every table & CSV/JSON export works immediately.
-  - Self-Evaluation computes real FAISS Retrieval Hit Rate, Expected Keyword Match,
-    and lexical groundedness faithfulness against retrieved chunks.
-
-Every response transparently reports `engine_mode`.
+- Uses lazy `genai.Client(api_key=settings.get_gemini_api_key())` so key updates
+  and production OS env vars are picked up cleanly without stale clients.
+- Validates Gemini connectivity safely in `check_gemini_health()` (never exposes key).
+- Gracefully falls back to real local FAISS extractive retrieval + heuristic parser
+  when `GEMINI_API_KEY` is absent or temporarily unreachable.
 """
 
+import hashlib
 import json
 import logging
 import re
 import threading
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from backend.config import settings
 from backend.database import ALL_DOCS_SCOPE
 from backend.ingest import get_document_text_with_pages, search_chunks
 from backend.models import FaithfulnessJudge, StructuredExtraction
 
-logger = logging.getLogger("docflow.rag")
+logger = logging.getLogger("docplus.rag")
 
 _client_lock = threading.Lock()
 _genai_client = None
 _cached_api_key = ""
+
+_health_cache_lock = threading.Lock()
+_health_cache: Dict[str, Any] = {"fingerprint": "", "checked_at": 0.0, "valid": None, "error": None}
+_HEALTH_CACHE_TTL_SEC = 60.0
 
 _STOPWORDS: Set[str] = {
     "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
@@ -47,23 +47,27 @@ class ConfigurationError(RuntimeError):
 
 
 def reset_gemini_client() -> None:
-    """Clear cached client after user updates GEMINI_API_KEY via settings API."""
+    """Clear cached client and health cache after GEMINI_API_KEY changes."""
     global _genai_client, _cached_api_key
     with _client_lock:
         _genai_client = None
         _cached_api_key = ""
+    with _health_cache_lock:
+        _health_cache.update({"fingerprint": "", "checked_at": 0.0, "valid": None, "error": None})
 
 
 def _get_gemini_client():
+    """Lazily initialize `google.genai.Client` using the active cleaned API key."""
     global _genai_client, _cached_api_key
-    if not settings.is_gemini_configured:
+    api_key = settings.get_gemini_api_key()
+    if not api_key:
         raise ConfigurationError("GEMINI_API_KEY is not configured.")
     with _client_lock:
-        if _genai_client is None or _cached_api_key != settings.gemini_api_key:
+        if _genai_client is None or _cached_api_key != api_key:
             from google import genai  # type: ignore
 
-            _genai_client = genai.Client(api_key=settings.gemini_api_key)
-            _cached_api_key = settings.gemini_api_key
+            _genai_client = genai.Client(api_key=api_key)
+            _cached_api_key = api_key
     return _genai_client
 
 
@@ -71,6 +75,75 @@ def _get_genai_types():
     from google.genai import types  # type: ignore
 
     return types
+
+
+def check_gemini_health(verify_remote: bool = True) -> Dict[str, Any]:
+    """
+    Verify Gemini API key presence and (when configured) perform a cached
+    lightweight remote check without ever returning or logging the key itself.
+    """
+    api_key = settings.get_gemini_api_key()
+    if not api_key:
+        return {
+            "configured": False,
+            "valid": False,
+            "model": settings.gemini_model,
+            "mode": "local_extractive",
+            "error": "GEMINI_API_KEY is not set or still uses a placeholder value.",
+        }
+
+    if not verify_remote:
+        return {
+            "configured": True,
+            "valid": None,
+            "model": settings.gemini_model,
+            "mode": "gemini",
+            "error": None,
+        }
+
+    fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    now = time.monotonic()
+    with _health_cache_lock:
+        if (
+            _health_cache["fingerprint"] == fingerprint
+            and (now - _health_cache["checked_at"]) < _HEALTH_CACHE_TTL_SEC
+        ):
+            return {
+                "configured": True,
+                "valid": _health_cache["valid"],
+                "model": settings.gemini_model,
+                "mode": "gemini" if _health_cache["valid"] else "local_extractive",
+                "error": _health_cache["error"],
+            }
+
+    try:
+        client = _get_gemini_client()
+        # Lightweight metadata read verifying the API key is accepted by Google.
+        pager = client.models.list()
+        next(iter(pager), None)
+        valid = True
+        err_msg = None
+    except Exception as exc:
+        valid = False
+        raw_err = str(exc) or exc.__class__.__name__
+        # Scrub key if an SDK error ever echoes it back.
+        if api_key in raw_err:
+            raw_err = raw_err.replace(api_key, "[REDACTED]")
+        err_msg = raw_err.splitlines()[0][:200]
+        logger.warning("Gemini key health check failed: %s", err_msg)
+
+    with _health_cache_lock:
+        _health_cache.update(
+            {"fingerprint": fingerprint, "checked_at": now, "valid": valid, "error": err_msg}
+        )
+
+    return {
+        "configured": True,
+        "valid": valid,
+        "model": settings.gemini_model,
+        "mode": "gemini" if valid else "local_extractive",
+        "error": err_msg,
+    }
 
 
 def _build_citations(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -107,21 +180,16 @@ def _tokenize_significant(text: str) -> List[str]:
     return [t for t in tokens if len(t) > 2 and t not in _STOPWORDS]
 
 
-# ---------------------------------------------------------------------------
-# Local Extractive RAG Fallback (100% Real Passages from FAISS, Zero Hallucination)
-# ---------------------------------------------------------------------------
-
 def _local_extractive_answer(question: str, chunks: List[Dict[str, Any]], multi_doc: bool) -> str:
     q_tokens = set(_tokenize_significant(question))
-    candidate_sentences: List[Tuple[float, str, str, int]] = []
+    candidates: List[Tuple[float, str, str, int]] = []
     seen: Set[str] = set()
 
     for chunk in chunks:
         chunk_score = float(chunk.get("score", 0.0))
         page = int(chunk.get("page_number", 1))
         filename = str(chunk.get("filename", "document.pdf"))
-        raw_parts = re.split(r"(?<=[.!?])\s+|\n+", chunk.get("text", ""))
-        for part in raw_parts:
+        for part in re.split(r"(?<=[.!?])\s+|\n+", chunk.get("text", "")):
             sent = re.sub(r"\s+", " ", part).strip()
             if len(sent) < 24:
                 continue
@@ -131,26 +199,24 @@ def _local_extractive_answer(question: str, chunks: List[Dict[str, Any]], multi_
             seen.add(key)
             s_tokens = set(_tokenize_significant(sent))
             overlap = len(q_tokens & s_tokens) / max(1, len(q_tokens)) if q_tokens else 0.0
-            combined = (overlap * 0.65) + (max(0.0, chunk_score) * 0.35)
-            candidate_sentences.append((combined, sent, filename, page))
+            candidates.append(((overlap * 0.65) + (max(0.0, chunk_score) * 0.35), sent, filename, page))
 
-    candidate_sentences.sort(key=lambda item: item[0], reverse=True)
-    top = candidate_sentences[:5]
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    top = candidates[:5]
 
     if not top:
         first = chunks[0]
         cite = f"({first['filename']}, Page {first['page_number']})" if multi_doc else f"(Page {first['page_number']})"
         return f"Relevant excerpt found {cite}:\n\n- {first['text'][:380].strip()}"
 
-    bullets = []
-    for _score, sent, filename, page in top:
-        cite = f"({filename}, Page {page})" if multi_doc else f"(Page {page})"
-        bullets.append(f"- {sent} {cite}")
-
+    bullets = [
+        f"- {sent} " + (f"({filename}, Page {page})" if multi_doc else f"(Page {page})")
+        for _score, sent, filename, page in top
+    ]
     return (
         "### Relevant Document Findings\n"
         + "\n".join(bullets)
-        + "\n\n*Mode: Local Extractive FAISS — add your `GEMINI_API_KEY` in Settings for full Gemini 2.5 Flash synthesis.*"
+        + "\n\n*Mode: Local Extractive FAISS — configure `GEMINI_API_KEY` for full Gemini 2.5 Flash synthesis.*"
     )
 
 
@@ -174,7 +240,7 @@ def _generate_grounded_answer(
         )
 
         system_instruction = (
-            "You are DocFlow AI, an enterprise document intelligence assistant. "
+            "You are DocPlus, an enterprise document intelligence assistant. "
             "Rules:\n"
             "1. Answer STRICTLY from the provided document excerpts.\n"
             "2. Do NOT use outside knowledge or extrapolate unsupported facts.\n"
@@ -203,16 +269,16 @@ def _generate_grounded_answer(
         if answer:
             return answer, "gemini"
     except Exception as exc:
-        logger.warning("Gemini Q&A call failed; falling back to local extractive RAG: %s", exc)
+        logger.warning("Gemini Q&A failed; falling back to local extractive RAG: %s", exc)
 
-    fallback = _local_extractive_answer(question, chunks, multi_doc)
-    return fallback, "local_extractive"
+    return _local_extractive_answer(question, chunks, multi_doc), "local_extractive"
 
 
 def answer_question(
     question: str,
     doc_id: str = ALL_DOCS_SCOPE,
     top_k: int = 6,
+    allowed_doc_ids: Optional[List[str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]], int, str]:
     start = time.perf_counter()
     multi_doc = not doc_id or doc_id in (ALL_DOCS_SCOPE, "all")
@@ -220,25 +286,20 @@ def answer_question(
         query=question,
         top_k=top_k,
         doc_id=None if multi_doc else doc_id,
+        allowed_doc_ids=allowed_doc_ids,
     )
 
     if not chunks:
-        latency_ms = int((time.perf_counter() - start) * 1000)
         return (
-            "No indexed content was found for the selected scope. Upload a PDF or click **Load Sample PDF** to begin.",
+            "No indexed content was found for your selected documents. Upload a PDF first.",
             [],
-            latency_ms,
+            int((time.perf_counter() - start) * 1000),
             "local_extractive",
         )
 
     answer, mode = _generate_grounded_answer(question=question, chunks=chunks, multi_doc=multi_doc)
-    citations = _build_citations(chunks)
-    return answer, citations, int((time.perf_counter() - start) * 1000), mode
+    return answer, _build_citations(chunks), int((time.perf_counter() - start) * 1000), mode
 
-
-# ---------------------------------------------------------------------------
-# Structured Data Extraction (Gemini Native JSON + Local Heuristic Fallback)
-# ---------------------------------------------------------------------------
 
 def _strip_code_fences(raw: str) -> str:
     text = raw.strip()
@@ -260,25 +321,21 @@ def _parse_page_blocks(doc_text: str) -> List[Tuple[int, str]]:
 
 def _local_heuristic_extract(doc_text: str, filename: str) -> Dict[str, Any]:
     pages = _parse_page_blocks(doc_text)
-    combined_lower = doc_text.lower()
+    lower = doc_text.lower()
 
-    # Infer document type
-    if any(k in combined_lower for k in ("invoice", "bill to", "amount due")):
-        doc_type = "Invoice"
-    elif any(k in combined_lower for k in ("master services agreement", "msa", "liability cap", "agreement")):
-        doc_type = "Financial Report / MSA" if "revenue" in combined_lower else "Contract / Agreement"
-    elif any(k in combined_lower for k in ("revenue", "ebitda", "arr", "fiscal", "quarterly")):
+    if any(k in lower for k in ("master services agreement", "msa", "liability cap")):
+        doc_type = "Financial Report / MSA" if "revenue" in lower else "Contract / MSA"
+    elif any(k in lower for k in ("revenue", "ebitda", "arr", "fiscal", "quarterly")):
         doc_type = "Financial Report"
-    elif any(k in combined_lower for k in ("abstract", "methodology", "references")):
+    elif any(k in lower for k in ("bill to", "amount due", "invoice #")):
+        doc_type = "Invoice"
+    elif any(k in lower for k in ("abstract", "methodology", "references")):
         doc_type = "Research Paper"
     else:
         doc_type = "Business Document"
 
-    # Title from first non-empty line on page 1
     first_lines = [ln.strip() for ln in (pages[0][1].splitlines() if pages else []) if len(ln.strip()) > 6]
     title = first_lines[0][:120] if first_lines else filename.replace(".pdf", "").replace("_", " ")
-
-    # Summary from top sentences on page 1
     p1_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", pages[0][1].replace("\n", " ")) if len(s.strip()) > 35]
     summary = " ".join(p1_sents[:3])[:650] or f"Indexed content extracted locally from {filename}."
 
@@ -296,76 +353,63 @@ def _local_heuristic_extract(doc_text: str, filename: str) -> Dict[str, Any]:
         r"\b([A-Z][a-z]+(?:\s+[A-Z][a-zA-Z]+){1,3}\s+(?:Inc\.|Ltd\.|Corp\.|LLC|LLP|Systems|Technologies|Solutions|Group))\b"
     )
     role_line_re = re.compile(
-        r"(?:•|-|\*)?\s*([A-Z][a-zA-Z.]+(?:\s+[A-Z][a-zA-Z.]+){1,2})\s*[—–-]\s*([^.,\n]{3,65})"
+        r"(?:•|-|\*|\u2022)?\s*([A-Z][a-zA-Z.]+(?:\s+[A-Z][a-zA-Z.]+){1,2})\s*[—–-]\s*([^.,\n]{3,65})"
     )
 
     key_dates: List[Dict[str, Any]] = []
     financials: List[Dict[str, Any]] = []
     entities: List[Dict[str, Any]] = []
     actions: List[Dict[str, Any]] = []
-
     seen_dates: Set[str] = set()
     seen_money: Set[str] = set()
     seen_entities: Set[str] = set()
 
     for page_num, p_text in pages:
         for line in p_text.splitlines():
-            clean_ln = re.sub(r"\s+", " ", line).strip()
-            if len(clean_ln) < 8:
+            clean = re.sub(r"\s+", " ", line).strip()
+            if len(clean) < 8:
                 continue
 
-            # Dates
-            for m in date_re.finditer(clean_ln):
-                d_val = m.group(0).strip()
-                if d_val.lower() not in seen_dates and len(key_dates) < 12:
-                    seen_dates.add(d_val.lower())
-                    key_dates.append({"date": d_val, "event": clean_ln[:140], "page": page_num})
+            for m in date_re.finditer(clean):
+                val = m.group(0).strip()
+                if val.lower() not in seen_dates and len(key_dates) < 12:
+                    seen_dates.add(val.lower())
+                    key_dates.append({"date": val, "event": clean[:140], "page": page_num})
 
-            # Financial Figures
-            for m in money_re.finditer(clean_ln):
+            for m in money_re.finditer(clean):
                 amt = m.group(0).strip()
-                sig = f"{amt}:{clean_ln[:20]}"
+                sig = f"{amt}:{clean[:20]}"
                 if sig in seen_money or len(financials) >= 14:
                     continue
                 seen_money.add(sig)
                 curr = "USD" if ("$" in amt or "USD" in amt.upper()) else (
                     "INR" if "₹" in amt else ("EUR" if "€" in amt else ("GBP" if "£" in amt else ("%" if "%" in amt else "Unspecified")))
                 )
-                label = clean_ln.split(amt)[0].strip(" -•:|()")[-55:] or "Metric / Figure"
-                financials.append({
-                    "label": label[:70],
-                    "amount": amt,
-                    "currency": curr,
-                    "context": clean_ln[:110],
-                    "page": page_num,
-                })
+                label = clean.split(amt)[0].strip(" -•:|()")[-55:] or "Metric / Figure"
+                financials.append({"label": label[:70], "amount": amt, "currency": curr, "context": clean[:110], "page": page_num})
 
-            # Entities (People w/ roles + Orgs)
-            rm = role_line_re.match(clean_ln)
+            rm = role_line_re.match(clean)
             if rm and len(entities) < 14:
                 name, role = rm.group(1).strip(), rm.group(2).strip()
                 if name.lower() not in seen_entities and len(name.split()) >= 2:
                     seen_entities.add(name.lower())
                     entities.append({"name": name, "role_or_type": role[:45], "organization": "", "page": page_num})
 
-            for em in entity_re.finditer(clean_ln):
+            for em in entity_re.finditer(clean):
                 org = em.group(1).strip()
                 if org.lower() not in seen_entities and len(entities) < 16:
                     seen_entities.add(org.lower())
                     entities.append({"name": org, "role_or_type": "Organization", "organization": org, "page": page_num})
 
-            # Action Items
-            lower_ln = clean_ln.lower()
-            if any(k in lower_ln for k in ("must ", "shall ", "high priority", "medium priority", "low priority", "owner:", "action item", "required ", "mandatory")) and len(actions) < 10:
-                priority = "High" if any(x in lower_ln for x in ("high priority", "mandatory", "critical")) else (
-                    "Low" if "low priority" in lower_ln else "Medium"
-                )
-                owner_match = re.search(r"Owner:\s*([^.;\n]+)", clean_ln, re.IGNORECASE)
-                date_match = date_re.search(clean_ln)
+            lc = clean.lower()
+            if any(k in lc for k in ("must ", "shall ", "high priority", "medium priority", "low priority", "owner:", "action item", "required ", "mandatory")) and len(actions) < 10:
+                priority = "High" if any(x in lc for x in ("high priority", "mandatory", "critical")) else ("Low" if "low priority" in lc else "Medium")
+                om = re.search(r"Owner:\s*([^.;\n]+)", clean, re.IGNORECASE)
+                dm = date_re.search(clean)
                 actions.append({
-                    "task": clean_ln[:180],
-                    "owner": owner_match.group(1).strip()[:50] if owner_match else "Unassigned",
-                    "deadline": date_match.group(0).strip() if date_match else "Unspecified",
+                    "task": clean[:180],
+                    "owner": om.group(1).strip()[:50] if om else "Unassigned",
+                    "deadline": dm.group(0).strip() if dm else "Unspecified",
                     "priority": priority,
                     "page": page_num,
                 })
@@ -391,11 +435,10 @@ def extract_structured_data(doc_id: str, filename: str) -> Tuple[Dict[str, Any],
         try:
             client = _get_gemini_client()
             types = _get_genai_types()
-
             system_instruction = (
-                "You are an enterprise data extraction engine. Extract structured business intelligence "
-                "STRICTLY from the provided document text. Use `--- [Page X] ---` markers for exact "
-                "1-based page numbers. Never fabricate values."
+                "You are an enterprise data extraction engine for DocPlus. Extract structured business "
+                "intelligence STRICTLY from the provided document text. Use `--- [Page X] ---` markers "
+                "for exact 1-based page numbers. Never fabricate values."
             )
             prompt = f"Source Filename: {filename}\n\nDocument Content:\n{doc_text}\n\nExtract structured JSON."
             response = client.models.generate_content(
@@ -420,13 +463,8 @@ def extract_structured_data(doc_id: str, filename: str) -> Tuple[Dict[str, Any],
         except Exception as exc:
             logger.warning("Gemini extraction failed; using local heuristic parser: %s", exc)
 
-    result = _local_heuristic_extract(doc_text, filename)
-    return result, int((time.perf_counter() - start) * 1000), "local_heuristic"
+    return _local_heuristic_extract(doc_text, filename), int((time.perf_counter() - start) * 1000), "local_heuristic"
 
-
-# ---------------------------------------------------------------------------
-# Self-Evaluation (Retrieval Hit Rate + Expected Match + Faithfulness)
-# ---------------------------------------------------------------------------
 
 def _check_expected_match(expected: str, haystack: str) -> bool:
     needle = (expected or "").strip().lower()
@@ -435,9 +473,9 @@ def _check_expected_match(expected: str, haystack: str) -> bool:
         return False
     if needle in target:
         return True
-    needle_compact = re.sub(r"[^a-z0-9]+", "", needle)
-    target_compact = re.sub(r"[^a-z0-9]+", "", target)
-    if len(needle_compact) >= 3 and needle_compact in target_compact:
+    nc = re.sub(r"[^a-z0-9]+", "", needle)
+    tc = re.sub(r"[^a-z0-9]+", "", target)
+    if len(nc) >= 3 and nc in tc:
         return True
     tokens = _tokenize_significant(needle)
     if len(tokens) >= 4:
@@ -446,20 +484,16 @@ def _check_expected_match(expected: str, haystack: str) -> bool:
 
 
 def _lexical_faithfulness(answer: str, retrieved_text: str) -> FaithfulnessJudge:
-    cleaned_answer = re.sub(r"\*Mode:.*?\*", "", answer, flags=re.DOTALL)
-    ans_tokens = set(_tokenize_significant(cleaned_answer))
+    cleaned = re.sub(r"\*Mode:.*?\*", "", answer, flags=re.DOTALL)
+    ans_tokens = set(_tokenize_significant(cleaned))
     ctx_tokens = set(_tokenize_significant(retrieved_text))
     if not ans_tokens:
         return FaithfulnessJudge(is_faithful=True, score=1.0, reason="Extractive response contains only cited context.")
     overlap = len(ans_tokens & ctx_tokens) / len(ans_tokens)
-    is_ok = overlap >= 0.65
     return FaithfulnessJudge(
-        is_faithful=is_ok,
+        is_faithful=overlap >= 0.65,
         score=round(min(1.0, overlap), 4),
-        reason=(
-            f"[Local lexical check] {round(overlap * 100, 1)}% of answer terms appear verbatim in retrieved FAISS excerpts. "
-            "Add GEMINI_API_KEY in Settings for LLM-as-a-judge semantic faithfulness grading."
-        ),
+        reason=f"[Local lexical check] {round(overlap * 100, 1)}% of answer terms appear in retrieved FAISS excerpts.",
     )
 
 
@@ -470,8 +504,7 @@ def _judge_faithfulness(question: str, answer: str, chunks: List[Dict[str, Any]]
             client = _get_gemini_client()
             types = _get_genai_types()
             prompt = (
-                "Compare ASSISTANT ANSWER strictly against RETRIEVED EXCERPTS. "
-                "Verify every factual claim, figure, date, and name is supported.\n\n"
+                "Compare ASSISTANT ANSWER strictly against RETRIEVED EXCERPTS.\n\n"
                 f"### Retrieved Excerpts\n{_format_context_block(chunks)}\n\n"
                 f"### User Question\n{question}\n\n"
                 f"### Assistant Answer\n{answer}\n"
@@ -495,17 +528,12 @@ def _judge_faithfulness(question: str, answer: str, chunks: List[Dict[str, Any]]
             if raw_text:
                 return FaithfulnessJudge.model_validate_json(raw_text), "gemini"
         except Exception as exc:
-            logger.warning("Gemini faithfulness judge failed; using lexical fallback: %s", exc)
+            logger.warning("Gemini faithfulness check failed; using lexical fallback: %s", exc)
 
     return _lexical_faithfulness(answer, retrieved_text), "local_lexical"
 
 
-def evaluate_rag(
-    doc_id: str,
-    question: str,
-    expected_keyword: str,
-    top_k: int = 6,
-) -> Dict[str, Any]:
+def evaluate_rag(doc_id: str, question: str, expected_keyword: str, top_k: int = 6) -> Dict[str, Any]:
     start = time.perf_counter()
     chunks = search_chunks(query=question, top_k=top_k, doc_id=doc_id)
 

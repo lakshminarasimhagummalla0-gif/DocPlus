@@ -1,32 +1,46 @@
 """
-DocFlow AI — FastAPI Application Entry Point (v2.0).
+DocPlus — FastAPI Application Entry Point (v2.1).
 
-Serves both the REST API (`/api/*`) and the Aurora Obsidian SaaS frontend (`/`)
-with zero CORS issues, dual-DB resilience (MySQL primary + SQLite auto-fallback),
-and local extractive RAG fallback when `GEMINI_API_KEY` is not yet configured.
+Serves the REST API (`/api/*`), JWT + bcrypt authentication (`/api/auth/*`),
+per-user isolated RAG workspace, inline PDF streaming (`/api/documents/{id}/file`),
+and the Obsidian SaaS frontend (`/`).
 """
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
-from typing import Optional
+from pathlib import Path
+from typing import Dict, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
+from backend.auth import (
+    clear_session_cookie,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    set_session_cookie,
+    validate_email,
+    validate_password,
+    verify_password,
+)
 from backend.config import settings, update_env_gemini_key
 from backend.database import (
     ALL_DOCS_SCOPE,
     DatabaseUnavailableError,
     check_db_health,
     clear_chat_history,
+    create_user,
     delete_document_records,
     dispose_engine,
     get_analytics_summary,
     get_chat_history,
     get_document,
     get_extracted_data,
+    get_user_by_email,
     init_db,
     insert_chat_message,
     insert_document,
@@ -47,6 +61,7 @@ from backend.models import (
     AnalyticsResponse,
     AskRequest,
     AskResponse,
+    AuthResponse,
     ChatHistoryResponse,
     DeleteDocumentResponse,
     DocumentListResponse,
@@ -56,12 +71,16 @@ from backend.models import (
     ExtractionResponse,
     GeminiKeyRequest,
     HealthResponse,
+    LoginRequest,
     PageInspectResponse,
+    SignupRequest,
     UploadResponse,
+    UserOut,
 )
 from backend.rag import (
     ConfigurationError,
     answer_question,
+    check_gemini_health,
     evaluate_rag,
     extract_structured_data,
     reset_gemini_client,
@@ -71,7 +90,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
 )
-logger = logging.getLogger("docflow.api")
+logger = logging.getLogger("docplus.api")
 
 
 @asynccontextmanager
@@ -80,7 +99,7 @@ async def lifespan(_app: FastAPI):
     init_db(raise_on_error=False)
     yield
     dispose_engine()
-    logger.info("DocFlow AI shut down cleanly.")
+    logger.info("DocPlus shut down cleanly.")
 
 
 app = FastAPI(
@@ -112,11 +131,7 @@ async def handle_db_unavailable(_request, exc: DatabaseUnavailableError):
 async def handle_config_error(_request, exc: ConfigurationError):
     return JSONResponse(
         status_code=503,
-        content={
-            "error": "gemini_not_configured",
-            "detail": str(exc),
-            "hint": "Set GEMINI_API_KEY in Settings or your `.env` file.",
-        },
+        content={"error": "gemini_not_configured", "detail": str(exc), "hint": "Set GEMINI_API_KEY in Settings or .env."},
     )
 
 
@@ -124,11 +139,7 @@ async def handle_config_error(_request, exc: ConfigurationError):
 async def handle_dependency_error(_request, exc: DependencyMissingError):
     return JSONResponse(
         status_code=503,
-        content={
-            "error": "dependency_missing",
-            "detail": str(exc),
-            "hint": "Run: pip install -r backend/requirements.txt",
-        },
+        content={"error": "dependency_missing", "detail": str(exc), "hint": "Run: pip install -r backend/requirements.txt"},
     )
 
 
@@ -139,32 +150,31 @@ def _normalize_scope(doc_id: Optional[str]) -> str:
     return cleaned
 
 
-def _require_document(doc_id: str) -> dict:
-    doc = get_document(doc_id)
+def _require_document(doc_id: str, user_id: str) -> dict:
+    doc = get_document(doc_id, user_id=user_id)
     if not doc:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' was not found.")
     return doc
 
 
 # ---------------------------------------------------------------------------
-# Health & Live Settings
+# Health & Settings
 # ---------------------------------------------------------------------------
 
 @app.get("/api/health", response_model=HealthResponse, tags=["System"])
 def health_check():
+    """Verify database (`SELECT 1`), Gemini API key presence/validity, and FAISS index status."""
     db_status = check_db_health()
-    gemini_status = {
-        "configured": settings.is_gemini_configured,
-        "model": settings.gemini_model,
-        "mode": "gemini" if settings.is_gemini_configured else "local_extractive",
-    }
+    gemini_status = check_gemini_health(verify_remote=True)
     vector_status = get_vector_store_status()
-    if db_status["connected"] and not db_status["fallback_active"] and gemini_status["configured"]:
+
+    if db_status["connected"] and gemini_status["configured"] and gemini_status.get("valid") is not False:
         overall = "ok"
     elif db_status["connected"]:
         overall = "ready_local"
     else:
         overall = "degraded"
+
     return HealthResponse(
         status=overall,
         app_name=settings.app_name,
@@ -176,38 +186,101 @@ def health_check():
 
 
 @app.post("/api/settings/gemini-key", tags=["System"])
-def save_gemini_key(payload: GeminiKeyRequest):
-    """Save a Gemini API key into `.env` and activate Gemini 2.5 Flash immediately."""
+def save_gemini_key(payload: GeminiKeyRequest, _user: Dict = Depends(get_current_user)):
+    """Save and activate a Gemini API key without restarting the server."""
     try:
         update_env_gemini_key(payload.api_key)
         reset_gemini_client()
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    gemini_status = check_gemini_health(verify_remote=True)
     return {
-        "configured": settings.is_gemini_configured,
-        "model": settings.gemini_model,
-        "message": "Gemini API key saved and activated. All AI modes now use Gemini 2.5 Flash.",
+        "gemini": gemini_status,
+        "message": (
+            "Gemini API key verified and activated."
+            if gemini_status.get("valid")
+            else f"Key saved, but verification failed: {gemini_status.get('error') or 'unknown error'}"
+        ),
     }
 
 
 @app.post("/api/settings/reconnect-db", tags=["System"])
-def retry_mysql_connection():
-    """Actively retry connecting to MySQL."""
-    status = reconnect_database()
-    if status.get("backend") == "mysql":
-        msg = f"Connected to MySQL at {status['host']}:{status['port']}/{status['database']}."
-    else:
-        msg = "MySQL still offline; continuing smoothly on local SQLite fallback."
-    return {"database": status, "message": msg}
+def retry_mysql_connection(_user: Dict = Depends(get_current_user)):
+    db_status = reconnect_database()
+    msg = (
+        f"Connected to MySQL at {db_status['host']}:{db_status['port']}/{db_status['database']}."
+        if db_status.get("backend") == "mysql"
+        else "MySQL still offline; using local SQLite fallback."
+    )
+    return {"database": db_status, "message": msg}
 
 
 # ---------------------------------------------------------------------------
-# 1. Multi-Document Management, Sample PDF & Page Inspector
+# Authentication (bcrypt + PyJWT)
 # ---------------------------------------------------------------------------
 
-def _store_ingested_document(result: dict) -> dict:
+@app.post("/api/auth/signup", response_model=AuthResponse, status_code=status.HTTP_201_CREATED, tags=["Auth"])
+def signup(payload: SignupRequest, response: Response):
+    try:
+        email = validate_email(payload.email)
+        password = validate_password(payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    full_name = payload.full_name.strip()
+    if len(full_name) < 2:
+        raise HTTPException(status_code=400, detail="Please enter your full name.")
+
+    if get_user_by_email(email):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    try:
+        user = create_user(
+            user_id=str(uuid.uuid4()),
+            full_name=full_name,
+            email=email,
+            password_hash=hash_password(password),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    token = create_access_token(user)
+    set_session_cookie(response, token)
+    return AuthResponse(token=token, user=UserOut(**user))
+
+
+@app.post("/api/auth/login", response_model=AuthResponse, tags=["Auth"])
+def login(payload: LoginRequest, response: Response):
+    email = (payload.email or "").strip().lower()
+    user_row = get_user_by_email(email)
+    if not user_row or not verify_password(payload.password, user_row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    public_user = {k: v for k, v in user_row.items() if k != "password_hash"}
+    token = create_access_token(public_user)
+    set_session_cookie(response, token)
+    return AuthResponse(token=token, user=UserOut(**public_user))
+
+
+@app.post("/api/auth/logout", tags=["Auth"])
+def logout(response: Response):
+    clear_session_cookie(response)
+    return {"message": "Signed out successfully."}
+
+
+@app.get("/api/auth/me", response_model=UserOut, tags=["Auth"])
+def me(current_user: Dict = Depends(get_current_user)):
+    return UserOut(**current_user)
+
+
+# ---------------------------------------------------------------------------
+# 1. Documents (Strictly Scoped per Authenticated User)
+# ---------------------------------------------------------------------------
+
+def _store_ingested_document(result: dict, user_id: str) -> dict:
     try:
         saved_doc = insert_document(
+            user_id=user_id,
             doc_id=result["doc_id"],
             filename=result["filename"],
             stored_filename=result["stored_filename"],
@@ -224,7 +297,7 @@ def _store_ingested_document(result: dict) -> dict:
 
 
 @app.post("/api/upload", response_model=UploadResponse, tags=["Documents"])
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(file: UploadFile = File(...), current_user: Dict = Depends(get_current_user)):
     try:
         content = await file.read()
         result = ingest_pdf(filename=file.filename or "document.pdf", content=content)
@@ -236,7 +309,7 @@ async def upload_document(file: UploadFile = File(...)):
         logger.exception("PDF ingestion failed")
         raise HTTPException(status_code=500, detail=f"Failed to process PDF: {exc}") from exc
 
-    saved_doc = _store_ingested_document(result)
+    saved_doc = _store_ingested_document(result, user_id=current_user["id"])
     return UploadResponse(
         document=DocumentOut(**saved_doc),
         processing_time_ms=result["processing_time_ms"],
@@ -245,12 +318,11 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 @app.post("/api/sample-pdf", response_model=UploadResponse, tags=["Documents"])
-def load_sample_pdf():
-    """Generate and index a realistic 5-page enterprise PDF for instant one-click demo."""
+def load_sample_pdf(current_user: Dict = Depends(get_current_user)):
     try:
         filename, content = generate_sample_enterprise_pdf()
         result = ingest_pdf(filename=filename, content=content)
-        saved_doc = _store_ingested_document(result)
+        saved_doc = _store_ingested_document(result, user_id=current_user["id"])
     except Exception as exc:
         logger.exception("Failed generating sample PDF")
         raise HTTPException(status_code=500, detail=f"Failed generating sample PDF: {exc}") from exc
@@ -263,8 +335,8 @@ def load_sample_pdf():
 
 
 @app.get("/api/documents", response_model=DocumentListResponse, tags=["Documents"])
-def get_documents():
-    docs = list_documents()
+def get_documents(current_user: Dict = Depends(get_current_user)):
+    docs = list_documents(user_id=current_user["id"])
     db_info = check_db_health()
     return DocumentListResponse(
         documents=[DocumentOut(**d) for d in docs],
@@ -275,16 +347,15 @@ def get_documents():
 
 
 @app.get("/api/documents/{doc_id}", response_model=DocumentOut, tags=["Documents"])
-def get_single_document(doc_id: str):
-    doc = _require_document(doc_id)
+def get_single_document(doc_id: str, current_user: Dict = Depends(get_current_user)):
+    doc = _require_document(doc_id, user_id=current_user["id"])
     doc["has_extraction"] = get_extracted_data(doc_id) is not None
     return DocumentOut(**doc)
 
 
 @app.get("/api/documents/{doc_id}/pages/{page_number}", response_model=PageInspectResponse, tags=["Documents"])
-def inspect_document_page(doc_id: str, page_number: int):
-    """Return exact extracted text and chunk count for a specific PDF page."""
-    doc = _require_document(doc_id)
+def inspect_document_page(doc_id: str, page_number: int, current_user: Dict = Depends(get_current_user)):
+    doc = _require_document(doc_id, user_id=current_user["id"])
     try:
         page_data = get_document_page_text(
             doc_id=doc_id,
@@ -298,11 +369,8 @@ def inspect_document_page(doc_id: str, page_number: int):
 
 
 @app.get("/api/documents/{doc_id}/file", tags=["Documents"])
-def serve_document_pdf(doc_id: str):
-    """Stream the original stored PDF inline for the split-screen PDF Preview iframe."""
-    from pathlib import Path
-
-    doc = _require_document(doc_id)
+def serve_document_pdf(doc_id: str, current_user: Dict = Depends(get_current_user)):
+    doc = _require_document(doc_id, user_id=current_user["id"])
     stored_name = Path(doc.get("stored_filename") or "").name
     if not stored_name:
         raise HTTPException(status_code=404, detail="Stored PDF file reference is missing.")
@@ -321,8 +389,8 @@ def serve_document_pdf(doc_id: str):
 
 
 @app.delete("/api/documents/{doc_id}", response_model=DeleteDocumentResponse, tags=["Documents"])
-def remove_document(doc_id: str):
-    deleted = delete_document_records(doc_id)
+def remove_document(doc_id: str, current_user: Dict = Depends(get_current_user)):
+    deleted = delete_document_records(doc_id, user_id=current_user["id"])
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Document '{doc_id}' was not found.")
     stats = delete_document_vectors(doc_id=doc_id, stored_filename=deleted.get("stored_filename"))
@@ -336,21 +404,22 @@ def remove_document(doc_id: str):
 
 
 # ---------------------------------------------------------------------------
-# 2. Grounded RAG Chat, History & Markdown Export
+# 2. Grounded RAG Chat & History
 # ---------------------------------------------------------------------------
 
 @app.post("/api/ask", response_model=AskResponse, tags=["RAG Chat"])
-def ask_documents(payload: AskRequest):
+def ask_documents(payload: AskRequest, current_user: Dict = Depends(get_current_user)):
+    user_id = current_user["id"]
     scope = _normalize_scope(payload.doc_id)
+    user_docs = list_documents(user_id=user_id)
+    allowed_doc_ids = [d["id"] for d in user_docs]
+
     if scope == ALL_DOCS_SCOPE:
         scope_label = "All Documents"
-        if not list_documents():
-            raise HTTPException(
-                status_code=400,
-                detail="No documents uploaded yet. Drop a PDF or click 'Load Sample PDF' first.",
-            )
+        if not user_docs:
+            raise HTTPException(status_code=400, detail="No documents uploaded yet. Upload a PDF first.")
     else:
-        doc = _require_document(scope)
+        doc = _require_document(scope, user_id=user_id)
         scope_label = doc["filename"]
 
     try:
@@ -358,12 +427,14 @@ def ask_documents(payload: AskRequest):
             question=payload.question.strip(),
             doc_id=scope,
             top_k=payload.top_k,
+            allowed_doc_ids=allowed_doc_ids,
         )
     except Exception as exc:
         logger.exception("Grounded RAG Q&A failed")
         raise HTTPException(status_code=500, detail=f"Failed to generate answer: {exc}") from exc
 
     saved = insert_chat_message(
+        user_id=user_id,
         doc_id=scope,
         scope_label=scope_label,
         question=payload.question.strip(),
@@ -385,25 +456,24 @@ def ask_documents(payload: AskRequest):
 
 
 @app.get("/api/history/{doc_id}", response_model=ChatHistoryResponse, tags=["RAG Chat"])
-def fetch_chat_history(doc_id: str, limit: int = 100):
+def fetch_chat_history(doc_id: str, limit: int = 100, current_user: Dict = Depends(get_current_user)):
     scope = _normalize_scope(doc_id)
-    messages = get_chat_history(doc_id=scope, limit=max(1, min(limit, 500)))
+    messages = get_chat_history(user_id=current_user["id"], doc_id=scope, limit=max(1, min(limit, 500)))
     return ChatHistoryResponse(doc_id=scope, messages=messages)
 
 
 @app.delete("/api/history/{doc_id}", tags=["RAG Chat"])
-def delete_chat_history(doc_id: str):
+def delete_chat_history(doc_id: str, current_user: Dict = Depends(get_current_user)):
     scope = _normalize_scope(doc_id)
-    deleted_count = clear_chat_history(doc_id=scope)
+    deleted_count = clear_chat_history(user_id=current_user["id"], doc_id=scope)
     return {"doc_id": scope, "deleted_messages": deleted_count, "message": "Chat history cleared."}
 
 
 @app.get("/api/documents/{doc_id}/export-chat", tags=["RAG Chat"])
-def export_chat_markdown(doc_id: str):
-    """Export conversation history for a document or 'all' as a clean Markdown report."""
+def export_chat_markdown(doc_id: str, current_user: Dict = Depends(get_current_user)):
     scope = _normalize_scope(doc_id)
-    title = "All Documents" if scope == ALL_DOCS_SCOPE else _require_document(scope)["filename"]
-    messages = get_chat_history(doc_id=scope, limit=500)
+    title = "All Documents" if scope == ALL_DOCS_SCOPE else _require_document(scope, user_id=current_user["id"])["filename"]
+    messages = get_chat_history(user_id=current_user["id"], doc_id=scope, limit=500)
     lines = [
         f"# DocPlus — Chat Report: {title}",
         "",
@@ -437,8 +507,8 @@ def export_chat_markdown(doc_id: str):
 # ---------------------------------------------------------------------------
 
 @app.post("/api/extract/{doc_id}", response_model=ExtractionResponse, tags=["Extraction"])
-def run_extraction(doc_id: str):
-    doc = _require_document(doc_id)
+def run_extraction(doc_id: str, current_user: Dict = Depends(get_current_user)):
+    doc = _require_document(doc_id, user_id=current_user["id"])
     try:
         extracted_dict, latency_ms, engine_mode = extract_structured_data(
             doc_id=doc_id,
@@ -463,13 +533,13 @@ def run_extraction(doc_id: str):
 
 
 @app.get("/api/extract/{doc_id}", response_model=ExtractionResponse, tags=["Extraction"])
-def get_extraction(doc_id: str):
-    doc = _require_document(doc_id)
+def get_extraction(doc_id: str, current_user: Dict = Depends(get_current_user)):
+    doc = _require_document(doc_id, user_id=current_user["id"])
     saved = get_extracted_data(doc_id)
     if not saved:
         raise HTTPException(
             status_code=404,
-            detail="No structured extraction exists yet. Click 'Extract Structured Data' to generate it.",
+            detail="No structured extraction exists yet. Click 'Extract Data' to generate it.",
         )
     return ExtractionResponse(
         doc_id=doc_id,
@@ -487,13 +557,13 @@ def get_extraction(doc_id: str):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/analytics", response_model=AnalyticsResponse, tags=["Analytics"])
-def fetch_analytics():
-    return AnalyticsResponse(**get_analytics_summary())
+def fetch_analytics(current_user: Dict = Depends(get_current_user)):
+    return AnalyticsResponse(**get_analytics_summary(user_id=current_user["id"]))
 
 
 @app.post("/api/evaluate/{doc_id}", response_model=EvaluationResultOut, tags=["Analytics"])
-def run_evaluation(doc_id: str, payload: EvaluateRequest):
-    doc = _require_document(doc_id)
+def run_evaluation(doc_id: str, payload: EvaluateRequest, current_user: Dict = Depends(get_current_user)):
+    doc = _require_document(doc_id, user_id=current_user["id"])
     try:
         result = evaluate_rag(
             doc_id=doc_id,
@@ -506,6 +576,7 @@ def run_evaluation(doc_id: str, payload: EvaluateRequest):
         raise HTTPException(status_code=500, detail=f"Self-evaluation failed: {exc}") from exc
 
     saved = insert_evaluation(
+        user_id=current_user["id"],
         doc_id=doc_id,
         question=payload.question.strip(),
         expected_keyword=payload.expected_keyword.strip(),
@@ -525,7 +596,7 @@ def run_evaluation(doc_id: str, payload: EvaluateRequest):
 
 
 # ---------------------------------------------------------------------------
-# Static Frontend Serving
+# Frontend Static Asset Serving
 # ---------------------------------------------------------------------------
 
 @app.get("/", include_in_schema=False)

@@ -1,6 +1,6 @@
 """
 PDF Ingestion, Overlapping Chunker, Embedding, FAISS Vector Store,
-Page Inspector, and Sample Enterprise PDF Generator for DocFlow AI.
+Page Inspector, and Sample Enterprise PDF Generator for DocPlus.
 """
 
 import io
@@ -20,7 +20,7 @@ from pypdf import PdfReader
 from backend.config import settings
 from backend.database import ALL_DOCS_SCOPE
 
-logger = logging.getLogger("docflow.ingest")
+logger = logging.getLogger("docplus.ingest")
 
 _model_lock = threading.Lock()
 _index_lock = threading.RLock()
@@ -518,9 +518,14 @@ def search_chunks(
     query: str,
     top_k: int = 6,
     doc_id: Optional[str] = None,
+    allowed_doc_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     cleaned_query = (query or "").strip()
     if not cleaned_query:
+        return []
+
+    allowed_set = set(allowed_doc_ids) if allowed_doc_ids is not None else None
+    if allowed_set is not None and len(allowed_set) == 0:
         return []
 
     with _index_lock:
@@ -534,7 +539,7 @@ def search_chunks(
         is_global = not doc_id or doc_id in (ALL_DOCS_SCOPE, "all")
         results: List[Dict[str, Any]] = []
 
-        if is_global:
+        if is_global and allowed_set is None:
             k = min(max(1, top_k), _faiss_index.ntotal)
             scores, indices = _faiss_index.search(query_vec, k)
             for score, idx in zip(scores[0], indices[0]):
@@ -544,7 +549,14 @@ def search_chunks(
                     {**_chunks_meta[int(idx)], "score": round(float(max(-1.0, min(1.0, score))), 4)}
                 )
         else:
-            matching_indices = [i for i, c in enumerate(_chunks_meta) if c.get("doc_id") == doc_id]
+            matching_indices = [
+                i
+                for i, c in enumerate(_chunks_meta)
+                if (
+                    (c.get("doc_id") == doc_id if not is_global else True)
+                    and (c.get("doc_id") in allowed_set if allowed_set is not None else True)
+                )
+            ]
             if not matching_indices:
                 return []
 
@@ -655,7 +667,7 @@ def get_document_page_text(doc_id: str, page_number: int, filename: str, total_p
 def generate_sample_enterprise_pdf() -> Tuple[str, bytes]:
     """
     Generate a rich, realistic 5-page Enterprise Annual Report & MSA PDF in memory
-    using `reportlab` so users can demo every DocFlow AI workflow in one click.
+    using `reportlab` so users can demo every DocPlus workflow in one click.
     """
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import LETTER

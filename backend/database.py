@@ -1,14 +1,16 @@
 """
-Dual-Mode Database Layer for DocFlow AI.
+Dual-Mode Database Layer for DocPlus.
 
 - Primary Database: MySQL 8+ (`mysql+pymysql://...` with SQLAlchemy QueuePool).
 - Automatic Zero-Config Fallback: When MySQL is offline and `ENABLE_SQLITE_FALLBACK=true`,
-  DocFlow AI seamlessly initializes an identical SQLite database at
-  `data/docflow_local.db` so every upload, chat, extraction, evaluation, and
-  analytics feature works 100% out-of-the-box with zero crashes.
+  DocPlus seamlessly initializes an identical SQLite database at
+  `data/docplus_local.db` so every feature runs reliably out of the box.
 
-All SQL statements use 100% parameterized SQLAlchemy `text()` bound values to
-prevent SQL injection.
+Includes:
+- `users` table for bcrypt + JWT authentication.
+- Safe idempotent schema migrations adding `user_id` to `documents`,
+  `chat_history`, and `evaluations` for strict per-user data isolation.
+- 100% parameterized SQLAlchemy `text()` queries to prevent SQL injection.
 """
 
 import json
@@ -22,15 +24,14 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Connection, Engine, URL
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.pool import QueuePool
 
 from backend.config import settings
 
-logger = logging.getLogger("docflow.database")
+logger = logging.getLogger("docplus.database")
 
 ALL_DOCS_SCOPE = "__all__"
-
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 _init_lock = threading.Lock()
@@ -41,7 +42,7 @@ _mysql_last_error: Optional[str] = None
 
 
 class DatabaseUnavailableError(RuntimeError):
-    """Raised only when MySQL is unreachable AND SQLite fallback is disabled."""
+    """Raised when MySQL is unreachable AND SQLite fallback is disabled."""
 
     def __init__(self, message: str, hint: str = ""):
         super().__init__(message)
@@ -54,7 +55,7 @@ class DatabaseUnavailableError(RuntimeError):
 def _validate_db_name(db_name: str) -> str:
     if not _SAFE_IDENTIFIER_RE.match(db_name):
         raise ValueError(
-            f"Invalid MYSQL_DB name '{db_name}'. Use only letters, numbers, and underscores (max 64 chars)."
+            f"Invalid MYSQL_DB name '{db_name}'. Use only letters, numbers, and underscores."
         )
     return db_name
 
@@ -78,8 +79,19 @@ def _build_mysql_url(database: Optional[str] = None) -> URL:
 
 MYSQL_SCHEMA_DDL: List[str] = [
     """
+    CREATE TABLE IF NOT EXISTS users (
+        id VARCHAR(36) PRIMARY KEY,
+        full_name VARCHAR(120) NOT NULL,
+        email VARCHAR(255) NOT NULL UNIQUE,
+        password_hash VARCHAR(255) NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_users_email (email)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
     CREATE TABLE IF NOT EXISTS documents (
         id VARCHAR(36) PRIMARY KEY,
+        user_id VARCHAR(36) NOT NULL DEFAULT '',
         filename VARCHAR(255) NOT NULL,
         stored_filename VARCHAR(255) NOT NULL,
         file_size_kb DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
@@ -88,12 +100,13 @@ MYSQL_SCHEMA_DDL: List[str] = [
         status VARCHAR(32) NOT NULL DEFAULT 'indexed',
         error_message TEXT NULL,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        INDEX idx_documents_created (created_at)
+        INDEX idx_documents_user_created (user_id, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
     CREATE TABLE IF NOT EXISTS chat_history (
         id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id VARCHAR(36) NOT NULL DEFAULT '',
         doc_id VARCHAR(36) NOT NULL,
         scope_label VARCHAR(255) NOT NULL DEFAULT 'All Documents',
         question TEXT NOT NULL,
@@ -101,7 +114,7 @@ MYSQL_SCHEMA_DDL: List[str] = [
         citations_json LONGTEXT NOT NULL,
         latency_ms INT NOT NULL DEFAULT 0,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        INDEX idx_chat_doc_created (doc_id, created_at)
+        INDEX idx_chat_user_doc_created (user_id, doc_id, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -119,6 +132,7 @@ MYSQL_SCHEMA_DDL: List[str] = [
     """
     CREATE TABLE IF NOT EXISTS evaluations (
         id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        user_id VARCHAR(36) NOT NULL DEFAULT '',
         doc_id VARCHAR(36) NOT NULL,
         question TEXT NOT NULL,
         expected_keyword VARCHAR(500) NOT NULL,
@@ -132,15 +146,26 @@ MYSQL_SCHEMA_DDL: List[str] = [
         cited_pages_json TEXT NOT NULL,
         latency_ms INT NOT NULL DEFAULT 0,
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        INDEX idx_evaluations_doc_created (doc_id, created_at)
+        INDEX idx_evaluations_user_doc_created (user_id, doc_id, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
 ]
 
 SQLITE_SCHEMA_DDL: List[str] = [
     """
+    CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_users_email ON users (email)",
+    """
     CREATE TABLE IF NOT EXISTS documents (
         id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL DEFAULT '',
         filename TEXT NOT NULL,
         stored_filename TEXT NOT NULL,
         file_size_kb REAL NOT NULL DEFAULT 0.0,
@@ -151,10 +176,10 @@ SQLITE_SCHEMA_DDL: List[str] = [
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_documents_created ON documents (created_at)",
     """
     CREATE TABLE IF NOT EXISTS chat_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL DEFAULT '',
         doc_id TEXT NOT NULL,
         scope_label TEXT NOT NULL DEFAULT 'All Documents',
         question TEXT NOT NULL,
@@ -164,7 +189,6 @@ SQLITE_SCHEMA_DDL: List[str] = [
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_chat_doc_created ON chat_history (doc_id, created_at)",
     """
     CREATE TABLE IF NOT EXISTS extracted_data (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,6 +203,7 @@ SQLITE_SCHEMA_DDL: List[str] = [
     """
     CREATE TABLE IF NOT EXISTS evaluations (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL DEFAULT '',
         doc_id TEXT NOT NULL,
         question TEXT NOT NULL,
         expected_keyword TEXT NOT NULL,
@@ -194,8 +219,31 @@ SQLITE_SCHEMA_DDL: List[str] = [
         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_evaluations_doc_created ON evaluations (doc_id, created_at)",
 ]
+
+
+def _ensure_user_id_column_mysql(conn: Connection, db_name: str, table: str) -> None:
+    exists = conn.execute(
+        text(
+            """
+            SELECT COUNT(*) FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA = :db_name AND TABLE_NAME = :table AND COLUMN_NAME = 'user_id'
+            """
+        ),
+        {"db_name": db_name, "table": table},
+    ).scalar()
+    if not exists:
+        conn.execute(text(f"ALTER TABLE `{table}` ADD COLUMN user_id VARCHAR(36) NOT NULL DEFAULT ''"))
+        conn.execute(text(f"CREATE INDEX `idx_{table}_user_id` ON `{table}` (`user_id`)"))
+        logger.info("Migrated MySQL table '%s': added user_id column", table)
+
+
+def _ensure_user_id_column_sqlite(conn: Connection, table: str) -> None:
+    cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table})")).all()}
+    if "user_id" not in cols:
+        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN user_id TEXT NOT NULL DEFAULT ''"))
+        logger.info("Migrated SQLite table '%s': added user_id column", table)
+    conn.execute(text(f"CREATE INDEX IF NOT EXISTS idx_{table}_user_id ON {table} (user_id)"))
 
 
 def _dispose_unlocked() -> None:
@@ -244,6 +292,8 @@ def _try_init_mysql_unlocked() -> Tuple[bool, Optional[str]]:
         with engine.begin() as conn:
             for ddl in MYSQL_SCHEMA_DDL:
                 conn.execute(text(ddl))
+            for tbl in ("documents", "chat_history", "evaluations"):
+                _ensure_user_id_column_mysql(conn, db_name, tbl)
 
         _dispose_unlocked()
         _engine = engine
@@ -280,6 +330,8 @@ def _init_sqlite_unlocked() -> Tuple[bool, Optional[str]]:
         with engine.begin() as conn:
             for ddl in SQLITE_SCHEMA_DDL:
                 conn.execute(text(ddl))
+            for tbl in ("documents", "chat_history", "evaluations"):
+                _ensure_user_id_column_sqlite(conn, tbl)
 
         _dispose_unlocked()
         _engine = engine
@@ -294,7 +346,6 @@ def _init_sqlite_unlocked() -> Tuple[bool, Optional[str]]:
 
 
 def init_db(raise_on_error: bool = False, prefer_mysql: bool = True) -> Tuple[bool, Optional[str]]:
-    """Initialize MySQL first; seamlessly activate local SQLite fallback if enabled."""
     with _init_lock:
         if prefer_mysql:
             ok, mysql_err = _try_init_mysql_unlocked()
@@ -319,7 +370,6 @@ def init_db(raise_on_error: bool = False, prefer_mysql: bool = True) -> Tuple[bo
 
 
 def reconnect_database() -> Dict[str, Any]:
-    """Actively retry MySQL connection (called from /api/settings/reconnect-db)."""
     with _init_lock:
         ok, _err = _try_init_mysql_unlocked()
         if not ok and settings.enable_sqlite_fallback and not _db_initialized:
@@ -341,27 +391,25 @@ def get_connection() -> Generator[Connection, None, None]:
             yield conn
     except OperationalError as exc:
         if _db_backend == "mysql" and settings.enable_sqlite_fallback:
-            logger.warning("MySQL connection dropped; falling back to local SQLite: %s", exc)
+            logger.warning("MySQL dropped; falling back to local SQLite: %s", exc)
             init_db(raise_on_error=True, prefer_mysql=False)
             assert _engine is not None
             with _engine.begin() as conn:
                 yield conn
         else:
-            raise DatabaseUnavailableError(
-                f"Database operation failed: {_summarize_db_error(exc)}"
-            ) from exc
+            raise DatabaseUnavailableError(f"Database operation failed: {_summarize_db_error(exc)}") from exc
 
 
 def check_db_health() -> Dict[str, Any]:
-    """Return accurate live database telemetry for `/api/health`."""
+    """Verify active database connectivity with `SELECT 1`."""
     try:
         if not _db_initialized or _engine is None:
             init_db(raise_on_error=False)
         if _engine is not None:
             with _engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
+                val = conn.execute(text("SELECT 1")).scalar()
             return {
-                "connected": True,
+                "connected": val == 1,
                 "backend": _db_backend,
                 "fallback_active": _db_backend == "sqlite",
                 "host": settings.mysql_host,
@@ -409,10 +457,59 @@ def _row_to_dict(row: Any) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Repository Functions (100% Parameterized & Portable Across MySQL + SQLite)
+# User Repository
+# ---------------------------------------------------------------------------
+
+def create_user(user_id: str, full_name: str, email: str, password_hash: str) -> Dict[str, Any]:
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO users (id, full_name, email, password_hash)
+                    VALUES (:id, :full_name, :email, :password_hash)
+                    """
+                ),
+                {
+                    "id": user_id,
+                    "full_name": full_name.strip(),
+                    "email": email.strip().lower(),
+                    "password_hash": password_hash,
+                },
+            )
+            row = conn.execute(
+                text("SELECT id, full_name, email, created_at FROM users WHERE id = :id"),
+                {"id": user_id},
+            ).mappings().first()
+        return _row_to_dict(row)
+    except IntegrityError as exc:
+        raise ValueError("An account with this email already exists.") from exc
+
+
+def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute(
+            text("SELECT id, full_name, email, password_hash, created_at FROM users WHERE email = :email"),
+            {"email": email.strip().lower()},
+        ).mappings().first()
+    return _row_to_dict(row) if row else None
+
+
+def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    with get_connection() as conn:
+        row = conn.execute(
+            text("SELECT id, full_name, email, created_at FROM users WHERE id = :id"),
+            {"id": user_id},
+        ).mappings().first()
+    return _row_to_dict(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Per-User Document / Chat / Extraction / Evaluation Repositories
 # ---------------------------------------------------------------------------
 
 def insert_document(
+    user_id: str,
     doc_id: str,
     filename: str,
     stored_filename: str,
@@ -427,16 +524,17 @@ def insert_document(
             text(
                 """
                 INSERT INTO documents (
-                    id, filename, stored_filename, file_size_kb,
+                    id, user_id, filename, stored_filename, file_size_kb,
                     total_pages, chunk_count, status, error_message
                 ) VALUES (
-                    :id, :filename, :stored_filename, :file_size_kb,
+                    :id, :user_id, :filename, :stored_filename, :file_size_kb,
                     :total_pages, :chunk_count, :status, :error_message
                 )
                 """
             ),
             {
                 "id": doc_id,
+                "user_id": user_id,
                 "filename": filename,
                 "stored_filename": stored_filename,
                 "file_size_kb": round(file_size_kb, 2),
@@ -447,13 +545,13 @@ def insert_document(
             },
         )
         row = conn.execute(
-            text("SELECT * FROM documents WHERE id = :id"),
-            {"id": doc_id},
+            text("SELECT * FROM documents WHERE id = :id AND user_id = :user_id"),
+            {"id": doc_id, "user_id": user_id},
         ).mappings().first()
     return _row_to_dict(row)
 
 
-def list_documents() -> List[Dict[str, Any]]:
+def list_documents(user_id: str) -> List[Dict[str, Any]]:
     with get_connection() as conn:
         rows = conn.execute(
             text(
@@ -463,9 +561,11 @@ def list_documents() -> List[Dict[str, Any]]:
                        d.created_at,
                        (SELECT COUNT(*) FROM extracted_data e WHERE e.doc_id = d.id) AS has_extraction
                 FROM documents d
+                WHERE d.user_id = :user_id
                 ORDER BY d.created_at DESC
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().all()
     result = []
     for row in rows:
@@ -475,31 +575,32 @@ def list_documents() -> List[Dict[str, Any]]:
     return result
 
 
-def get_document(doc_id: str) -> Optional[Dict[str, Any]]:
+def get_document(doc_id: str, user_id: str) -> Optional[Dict[str, Any]]:
     with get_connection() as conn:
         row = conn.execute(
-            text("SELECT * FROM documents WHERE id = :id"),
-            {"id": doc_id},
+            text("SELECT * FROM documents WHERE id = :id AND user_id = :user_id"),
+            {"id": doc_id, "user_id": user_id},
         ).mappings().first()
     return _row_to_dict(row) if row else None
 
 
-def delete_document_records(doc_id: str) -> Optional[Dict[str, Any]]:
+def delete_document_records(doc_id: str, user_id: str) -> Optional[Dict[str, Any]]:
     with get_connection() as conn:
         row = conn.execute(
-            text("SELECT * FROM documents WHERE id = :id"),
-            {"id": doc_id},
+            text("SELECT * FROM documents WHERE id = :id AND user_id = :user_id"),
+            {"id": doc_id, "user_id": user_id},
         ).mappings().first()
         if not row:
             return None
-        conn.execute(text("DELETE FROM chat_history WHERE doc_id = :id"), {"id": doc_id})
-        conn.execute(text("DELETE FROM evaluations WHERE doc_id = :id"), {"id": doc_id})
+        conn.execute(text("DELETE FROM chat_history WHERE doc_id = :id AND user_id = :user_id"), {"id": doc_id, "user_id": user_id})
+        conn.execute(text("DELETE FROM evaluations WHERE doc_id = :id AND user_id = :user_id"), {"id": doc_id, "user_id": user_id})
         conn.execute(text("DELETE FROM extracted_data WHERE doc_id = :id"), {"id": doc_id})
-        conn.execute(text("DELETE FROM documents WHERE id = :id"), {"id": doc_id})
+        conn.execute(text("DELETE FROM documents WHERE id = :id AND user_id = :user_id"), {"id": doc_id, "user_id": user_id})
     return _row_to_dict(row)
 
 
 def insert_chat_message(
+    user_id: str,
     doc_id: str,
     scope_label: str,
     question: str,
@@ -513,13 +614,14 @@ def insert_chat_message(
             text(
                 """
                 INSERT INTO chat_history (
-                    doc_id, scope_label, question, answer, citations_json, latency_ms
+                    user_id, doc_id, scope_label, question, answer, citations_json, latency_ms
                 ) VALUES (
-                    :doc_id, :scope_label, :question, :answer, :citations_json, :latency_ms
+                    :user_id, :doc_id, :scope_label, :question, :answer, :citations_json, :latency_ms
                 )
                 """
             ),
             {
+                "user_id": user_id,
                 "doc_id": doc_id,
                 "scope_label": scope_label,
                 "question": question,
@@ -538,19 +640,19 @@ def insert_chat_message(
     return data
 
 
-def get_chat_history(doc_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+def get_chat_history(user_id: str, doc_id: str, limit: int = 100) -> List[Dict[str, Any]]:
     with get_connection() as conn:
         rows = conn.execute(
             text(
                 """
                 SELECT id, doc_id, scope_label, question, answer, citations_json, latency_ms, created_at
                 FROM chat_history
-                WHERE doc_id = :doc_id
+                WHERE user_id = :user_id AND doc_id = :doc_id
                 ORDER BY created_at ASC, id ASC
                 LIMIT :limit
                 """
             ),
-            {"doc_id": doc_id, "limit": int(limit)},
+            {"user_id": user_id, "doc_id": doc_id, "limit": int(limit)},
         ).mappings().all()
 
     items: List[Dict[str, Any]] = []
@@ -564,11 +666,11 @@ def get_chat_history(doc_id: str, limit: int = 100) -> List[Dict[str, Any]]:
     return items
 
 
-def clear_chat_history(doc_id: str) -> int:
+def clear_chat_history(user_id: str, doc_id: str) -> int:
     with get_connection() as conn:
         res = conn.execute(
-            text("DELETE FROM chat_history WHERE doc_id = :doc_id"),
-            {"doc_id": doc_id},
+            text("DELETE FROM chat_history WHERE user_id = :user_id AND doc_id = :doc_id"),
+            {"user_id": user_id, "doc_id": doc_id},
         )
     return int(res.rowcount or 0)
 
@@ -594,14 +696,8 @@ def upsert_extracted_data(doc_id: str, payload: Dict[str, Any], latency_ms: int)
                     latency_ms = excluded.latency_ms,
                     updated_at = CURRENT_TIMESTAMP
             """
-        conn.execute(
-            text(sql),
-            {"doc_id": doc_id, "json_payload": payload_str, "latency_ms": latency_ms},
-        )
-        row = conn.execute(
-            text("SELECT * FROM extracted_data WHERE doc_id = :doc_id"),
-            {"doc_id": doc_id},
-        ).mappings().first()
+        conn.execute(text(sql), {"doc_id": doc_id, "json_payload": payload_str, "latency_ms": latency_ms})
+        row = conn.execute(text("SELECT * FROM extracted_data WHERE doc_id = :doc_id"), {"doc_id": doc_id}).mappings().first()
     item = _row_to_dict(row)
     item["data"] = payload
     return item
@@ -609,10 +705,7 @@ def upsert_extracted_data(doc_id: str, payload: Dict[str, Any], latency_ms: int)
 
 def get_extracted_data(doc_id: str) -> Optional[Dict[str, Any]]:
     with get_connection() as conn:
-        row = conn.execute(
-            text("SELECT * FROM extracted_data WHERE doc_id = :doc_id"),
-            {"doc_id": doc_id},
-        ).mappings().first()
+        row = conn.execute(text("SELECT * FROM extracted_data WHERE doc_id = :doc_id"), {"doc_id": doc_id}).mappings().first()
     if not row:
         return None
     item = _row_to_dict(row)
@@ -624,6 +717,7 @@ def get_extracted_data(doc_id: str) -> Optional[Dict[str, Any]]:
 
 
 def insert_evaluation(
+    user_id: str,
     doc_id: str,
     question: str,
     expected_keyword: str,
@@ -643,12 +737,12 @@ def insert_evaluation(
             text(
                 """
                 INSERT INTO evaluations (
-                    doc_id, question, expected_keyword, generated_answer,
+                    user_id, doc_id, question, expected_keyword, generated_answer,
                     retrieval_hit, retrieval_score, keyword_match,
                     faithfulness_pass, faithfulness_score, faithfulness_reason,
                     cited_pages_json, latency_ms
                 ) VALUES (
-                    :doc_id, :question, :expected_keyword, :generated_answer,
+                    :user_id, :doc_id, :question, :expected_keyword, :generated_answer,
                     :retrieval_hit, :retrieval_score, :keyword_match,
                     :faithfulness_pass, :faithfulness_score, :faithfulness_reason,
                     :cited_pages_json, :latency_ms
@@ -656,6 +750,7 @@ def insert_evaluation(
                 """
             ),
             {
+                "user_id": user_id,
                 "doc_id": doc_id,
                 "question": question,
                 "expected_keyword": expected_keyword,
@@ -671,10 +766,7 @@ def insert_evaluation(
             },
         )
         new_id = res.lastrowid
-        row = conn.execute(
-            text("SELECT * FROM evaluations WHERE id = :id"),
-            {"id": new_id},
-        ).mappings().first()
+        row = conn.execute(text("SELECT * FROM evaluations WHERE id = :id"), {"id": new_id}).mappings().first()
     item = _row_to_dict(row)
     item["retrieval_hit"] = bool(item["retrieval_hit"])
     item["keyword_match"] = bool(item["keyword_match"])
@@ -683,7 +775,7 @@ def insert_evaluation(
     return item
 
 
-def get_analytics_summary() -> Dict[str, Any]:
+def get_analytics_summary(user_id: str) -> Dict[str, Any]:
     with get_connection() as conn:
         doc_stats = conn.execute(
             text(
@@ -692,8 +784,10 @@ def get_analytics_summary() -> Dict[str, Any]:
                        COALESCE(SUM(chunk_count), 0) AS total_chunks,
                        COALESCE(SUM(total_pages), 0) AS total_pages
                 FROM documents
+                WHERE user_id = :user_id
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().first()
 
         chat_stats = conn.execute(
@@ -702,12 +796,22 @@ def get_analytics_summary() -> Dict[str, Any]:
                 SELECT COUNT(*) AS total_queries,
                        COALESCE(AVG(latency_ms), 0) AS avg_latency_ms
                 FROM chat_history
+                WHERE user_id = :user_id
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().first()
 
         ext_stats = conn.execute(
-            text("SELECT COUNT(*) AS total_extractions FROM extracted_data")
+            text(
+                """
+                SELECT COUNT(*) AS total_extractions
+                FROM extracted_data e
+                INNER JOIN documents d ON d.id = e.doc_id
+                WHERE d.user_id = :user_id
+                """
+            ),
+            {"user_id": user_id},
         ).mappings().first()
 
         eval_stats = conn.execute(
@@ -718,21 +822,25 @@ def get_analytics_summary() -> Dict[str, Any]:
                        COALESCE(AVG(keyword_match), 0) AS keyword_match_rate,
                        COALESCE(AVG(faithfulness_pass), 0) AS faithfulness_pass_rate
                 FROM evaluations
+                WHERE user_id = :user_id
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().first()
 
         doc_breakdown_rows = conn.execute(
             text(
                 """
                 SELECT d.id, d.filename, d.total_pages, d.chunk_count, d.file_size_kb,
-                       (SELECT COUNT(*) FROM chat_history c WHERE c.doc_id = d.id) AS query_count,
-                       (SELECT COUNT(*) FROM evaluations e WHERE e.doc_id = d.id) AS eval_count
+                       (SELECT COUNT(*) FROM chat_history c WHERE c.doc_id = d.id AND c.user_id = :user_id) AS query_count,
+                       (SELECT COUNT(*) FROM evaluations e WHERE e.doc_id = d.id AND e.user_id = :user_id) AS eval_count
                 FROM documents d
+                WHERE d.user_id = :user_id
                 ORDER BY d.chunk_count DESC, d.created_at DESC
                 LIMIT 12
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().all()
 
         recent_queries_rows = conn.execute(
@@ -740,10 +848,12 @@ def get_analytics_summary() -> Dict[str, Any]:
                 """
                 SELECT id, doc_id, scope_label, question, latency_ms, created_at
                 FROM chat_history
+                WHERE user_id = :user_id
                 ORDER BY created_at DESC, id DESC
                 LIMIT 12
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().all()
 
         recent_evals_rows = conn.execute(
@@ -756,10 +866,12 @@ def get_analytics_summary() -> Dict[str, Any]:
                        e.cited_pages_json, e.latency_ms, e.created_at
                 FROM evaluations e
                 LEFT JOIN documents d ON d.id = e.doc_id
+                WHERE e.user_id = :user_id
                 ORDER BY e.created_at DESC, e.id DESC
                 LIMIT 15
                 """
-            )
+            ),
+            {"user_id": user_id},
         ).mappings().all()
 
     recent_evals: List[Dict[str, Any]] = []

@@ -11,6 +11,10 @@ services:
         value: gemini-2.5-flash
       - key: GEMINI_API_KEY
         sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
       - key: MYSQL_HOST
         sync: false
       - key: MYSQL_PORT
@@ -20,4 +24,4 @@ services:
       - key: MYSQL_PASSWORD
         sync: false
       - key: MYSQL_DB
-        value: docflow_ai
+        value: docplus

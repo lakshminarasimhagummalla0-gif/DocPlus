@@ -14,9 +14,13 @@
   const ALL_SCOPE = "__all__";
   const MAX_FILE_BYTES = 25 * 1024 * 1024;
   const THEME_KEY = "docplus_theme";
+  const TOKEN_KEY = "docplus_token";
 
   const state = {
     theme: localStorage.getItem(THEME_KEY) || "dark",
+    token: localStorage.getItem(TOKEN_KEY) || "",
+    user: null,
+    authMode: "login", // "login" | "signup"
     sidebarCollapsed: false,
     activeView: "chat",
     selectedDocId: ALL_SCOPE,
@@ -44,6 +48,24 @@
 
   const $ = (id) => document.getElementById(id);
   const el = {
+    authScreen: $("auth-screen"),
+    authThemeToggle: $("auth-theme-toggle"),
+    authHeading: $("auth-heading"),
+    authSub: $("auth-sub"),
+    authTabLogin: $("auth-tab-login"),
+    authTabSignup: $("auth-tab-signup"),
+    authForm: $("auth-form"),
+    authNameGroup: $("auth-name-group"),
+    authName: $("auth-name"),
+    authEmail: $("auth-email"),
+    authPassword: $("auth-password"),
+    authError: $("auth-error"),
+    authSubmitBtn: $("auth-submit-btn"),
+    appShell: $("app-shell"),
+    userAvatar: $("user-avatar"),
+    userName: $("user-name"),
+    userEmail: $("user-email"),
+    logoutBtn: $("logout-btn"),
     globalDropOverlay: $("global-drop-overlay"),
     sidebar: $("sidebar"),
     sidebarBackdrop: $("sidebar-backdrop"),
@@ -250,9 +272,15 @@
   // API Client
   // -------------------------------------------------------------------------
   async function api(url, options = {}) {
+    const authHeaders = state.token ? { Authorization: `Bearer ${state.token}` } : {};
     const cfg = {
-      headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) },
+      credentials: "same-origin",
       ...options,
+      headers: {
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...authHeaders,
+        ...(options.headers || {}),
+      },
     };
     let res;
     try {
@@ -262,12 +290,110 @@
     }
     const ct = res.headers.get("content-type") || "";
     const data = ct.includes("application/json") ? await res.json() : null;
+    if (res.status === 401 && !url.startsWith("/api/auth/login") && !url.startsWith("/api/auth/signup")) {
+      showAuthScreen("login");
+      const err = new Error(data?.detail || "Please sign in to continue.");
+      err.status = 401;
+      throw err;
+    }
     if (!res.ok) {
       const err = new Error(data?.detail || data?.message || `Error ${res.status}`);
       err.status = res.status;
       throw err;
     }
     return data;
+  }
+
+  // -------------------------------------------------------------------------
+  // Authentication Flow (Signup / Login / Logout)
+  // -------------------------------------------------------------------------
+  function setAuthMode(mode) {
+    state.authMode = mode === "signup" ? "signup" : "login";
+    const isSignup = state.authMode === "signup";
+    el.authTabLogin.classList.toggle("active", !isSignup);
+    el.authTabSignup.classList.toggle("active", isSignup);
+    el.authTabLogin.setAttribute("aria-selected", String(!isSignup));
+    el.authTabSignup.setAttribute("aria-selected", String(isSignup));
+    el.authNameGroup.classList.toggle("hidden", !isSignup);
+    el.authHeading.textContent = isSignup ? "Create your DocPlus account" : "Sign in to your workspace";
+    el.authSubmitBtn.textContent = isSignup ? "Create account" : "Sign in";
+    el.authPassword.autocomplete = isSignup ? "new-password" : "current-password";
+    el.authError.classList.add("hidden");
+  }
+
+  function showAuthScreen(mode = "login") {
+    state.user = null;
+    state.token = "";
+    localStorage.removeItem(TOKEN_KEY);
+    setAuthMode(mode);
+    el.appShell.classList.add("hidden");
+    el.authScreen.classList.remove("hidden");
+  }
+
+  function showWorkspace(user) {
+    state.user = user;
+    const initials = (user.full_name || user.email || "U")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((s) => s[0]?.toUpperCase() || "")
+      .join("");
+    el.userAvatar.textContent = initials || "U";
+    el.userName.textContent = user.full_name || "User";
+    el.userEmail.textContent = user.email || "";
+    el.authScreen.classList.add("hidden");
+    el.appShell.classList.remove("hidden");
+  }
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    el.authError.classList.add("hidden");
+    const isSignup = state.authMode === "signup";
+    const email = el.authEmail.value.trim();
+    const password = el.authPassword.value;
+    const fullName = el.authName.value.trim();
+
+    if (isSignup && fullName.length < 2) {
+      el.authError.textContent = "Please enter your full name.";
+      el.authError.classList.remove("hidden");
+      return;
+    }
+    if (!email || !password) {
+      el.authError.textContent = "Please enter both email and password.";
+      el.authError.classList.remove("hidden");
+      return;
+    }
+
+    el.authSubmitBtn.disabled = true;
+    el.authSubmitBtn.textContent = isSignup ? "Creating…" : "Signing in…";
+    try {
+      const endpoint = isSignup ? "/api/auth/signup" : "/api/auth/login";
+      const body = isSignup ? { full_name: fullName, email, password } : { email, password };
+      const data = await api(endpoint, { method: "POST", body: JSON.stringify(body) });
+      state.token = data.token || "";
+      if (state.token) localStorage.setItem(TOKEN_KEY, state.token);
+      el.authPassword.value = "";
+      showWorkspace(data.user);
+      toast(isSignup ? `Welcome to DocPlus, ${data.user.full_name}` : `Signed in as ${data.user.email}`, "success", 2800);
+      await bootWorkspace();
+    } catch (err) {
+      el.authError.textContent = err.message;
+      el.authError.classList.remove("hidden");
+    } finally {
+      el.authSubmitBtn.disabled = false;
+      el.authSubmitBtn.textContent = isSignup ? "Create account" : "Sign in";
+    }
+  }
+
+  async function handleLogout() {
+    try { await api("/api/auth/logout", { method: "POST" }); } catch (_e) {}
+    state.documents = [];
+    state.messages = [];
+    state.extraction = null;
+    state.selectedDocId = ALL_SCOPE;
+    closePdfPanel();
+    showAuthScreen("login");
+    toast("Signed out", "info", 2000);
   }
 
   // -------------------------------------------------------------------------
@@ -394,7 +520,7 @@
       const db = h.mysql || {};
       const gem = h.gemini || {};
 
-      if (db.backend === "mysql" && gem.configured) {
+      if (db.backend === "mysql" && gem.configured && gem.valid !== false) {
         el.healthDot.className = "status-dot dot-ready";
         el.healthLabel.textContent = "All ready";
         el.statusBanner.classList.add("hidden");
@@ -404,6 +530,7 @@
         const notes = [];
         if (db.fallback_active) notes.push("MySQL disconnected — running on local SQLite storage");
         if (!gem.configured) notes.push("GEMINI_API_KEY not set — using local FAISS extractive mode");
+        else if (gem.valid === false) notes.push(`GEMINI_API_KEY invalid (${gem.error || "check key"})`);
         if (notes.length) {
           el.statusBanner.classList.remove("hidden");
           el.statusBannerDot.className = "status-dot dot-warning";
@@ -443,9 +570,9 @@
       <div class="health-row">
         <div>
           <div class="health-row-title">Language Model</div>
-          <div class="health-row-sub">${gem.configured ? `${esc(gem.model)} connected via google-genai` : "No API key — local extractive RAG & parser active"}</div>
+          <div class="health-row-sub">${gem.configured ? (gem.valid === false ? `Key error: ${esc(gem.error || "rejected")}` : `${esc(gem.model)} connected via google-genai`) : "No API key — local extractive RAG & parser active"}</div>
         </div>
-        <span class="badge ${gem.configured ? "badge-hit" : "badge-warn"}">${gem.configured ? "Active" : "Local"}</span>
+        <span class="badge ${gem.configured && gem.valid !== false ? "badge-hit" : (gem.valid === false ? "badge-miss" : "badge-warn")}">${gem.configured && gem.valid !== false ? "Active" : (gem.valid === false ? "Invalid" : "Local")}</span>
       </div>
       <div class="health-row">
         <div>
@@ -570,6 +697,8 @@
 
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload", true);
+    xhr.withCredentials = true;
+    if (state.token) xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && evt.loaded >= evt.total) {
@@ -1451,6 +1580,11 @@
   // Event Binding & Boot
   // -------------------------------------------------------------------------
   function bindEvents() {
+    el.authThemeToggle.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+    el.authTabLogin.addEventListener("click", () => setAuthMode("login"));
+    el.authTabSignup.addEventListener("click", () => setAuthMode("signup"));
+    el.authForm.addEventListener("submit", handleAuthSubmit);
+    el.logoutBtn.addEventListener("click", handleLogout);
     el.themeToggleBtn.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
     el.sidebarCollapseBtn.addEventListener("click", () => setSidebarCollapsed(true));
     el.sidebarExpandBtn.addEventListener("click", () => setSidebarCollapsed(false));
@@ -1583,13 +1717,26 @@
     });
   }
 
-  async function init() {
-    applyTheme(state.theme);
-    bindEvents();
+  async function bootWorkspace() {
     syncHeader();
     renderChatEmpty();
     await Promise.all([loadHealth(), loadDocuments()]);
     await loadChatHistory();
+  }
+
+  async function init() {
+    applyTheme(state.theme);
+    bindEvents();
+
+    // Check existing session (HttpOnly cookie or localStorage JWT)
+    try {
+      const user = await api("/api/auth/me");
+      showWorkspace(user);
+      await bootWorkspace();
+    } catch (_err) {
+      showAuthScreen("login");
+      loadHealth();
+    }
   }
 
   init();

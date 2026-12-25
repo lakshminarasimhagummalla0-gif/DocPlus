@@ -1,1 +1,1 @@
-"""DocFlow AI backend package."""
+"""DocPlus backend package."""
