@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     )
 
     # --- App Metadata ---
-    app_name: str = "DocFlow AI — Enterprise Document & Data Intelligence Platform"
+    app_name: str = "DocPlus — Enterprise Document & Data Intelligence Platform"
     app_version: str = "2.0.0"
     debug: bool = False
     cors_origins: str = "http://localhost:8000,http://127.0.0.1:8000"

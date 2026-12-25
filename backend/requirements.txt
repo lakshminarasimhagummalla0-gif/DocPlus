@@ -9,8 +9,9 @@ pydantic-settings>=2.3.0
 python-multipart>=0.0.9
 python-dotenv>=1.0.1
 
-# PDF Parsing & Vector RAG Engine
+# PDF Parsing, Sample Generator & Vector RAG Engine
 pypdf>=4.2.0
+reportlab>=4.0.0
 sentence-transformers>=3.0.0
 faiss-cpu>=1.8.0
 numpy>=1.26.0
